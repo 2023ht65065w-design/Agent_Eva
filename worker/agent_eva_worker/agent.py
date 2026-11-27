@@ -1,0 +1,182 @@
+import ctypes
+import os
+import platform
+import shutil
+import socket
+import time
+from pathlib import Path
+
+import requests
+
+
+def _split_roots(value):
+    """Accept the native path separator and semicolons on either OS."""
+    if isinstance(value, (list, tuple)):
+        return [str(item).strip() for item in value if str(item).strip()]
+    raw = str(value or "")
+    items = raw.replace(";", os.pathsep).split(os.pathsep)
+    return [item.strip() for item in items if item.strip()]
+
+
+def _memory_bytes():
+    if os.name == "nt":
+        class MemoryStatus(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+
+        try:
+            status = MemoryStatus()
+            status.dwLength = ctypes.sizeof(status)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return int(status.ullTotalPhys)
+        except (AttributeError, OSError):
+            pass
+    if hasattr(os, "sysconf"):
+        try:
+            pages = os.sysconf("SC_PHYS_PAGES")
+            page_size = os.sysconf("SC_PAGE_SIZE")
+            if pages > 0 and page_size > 0:
+                return int(pages * page_size)
+        except (ValueError, OSError):
+            pass
+    return None
+
+
+def collect_host_metadata():
+    tool_names = ("python3", "python", "git", "cmake", "ninja", "gcc", "g++", "clang", "clang++")
+    return {
+        "platform": platform.platform(),
+        "system": platform.system(),
+        "release": platform.release(),
+        "machine": platform.machine(),
+        "python_version": platform.python_version(),
+        "cpu_count": os.cpu_count(),
+        "cpu_model": platform.processor() or None,
+        "memory_bytes": _memory_bytes(),
+        "nvidia_smi_path": shutil.which("nvidia-smi"),
+        "available_tools": {name: shutil.which(name) is not None for name in tool_names},
+    }
+
+
+class Worker:
+    def __init__(self, server_url=None, token=None, worker_id=None, name=None, roots=None, session=None):
+        self.server_url = (server_url or os.getenv("AGENT_EVA_SERVER_URL", "")).rstrip("/")
+        self.token = token or os.getenv("AGENT_EVA_SHARED_TOKEN", "")
+        self.worker_id = worker_id or os.getenv("AGENT_EVA_WORKER_ID", socket.gethostname().lower())
+        self.name = name or os.getenv("AGENT_EVA_WORKER_NAME", socket.gethostname())
+        root_value = roots if roots is not None else os.getenv("AGENT_EVA_WORKSPACE_ROOTS", "")
+        self.roots = [Path(path).expanduser().resolve() for path in _split_roots(root_value)]
+        self.session = session or requests.Session()
+        self.session.headers.update({"Authorization": f"Bearer {self.token}"})
+        self.metadata = collect_host_metadata()
+
+    def validate_config(self):
+        if not self.server_url or not self.token or not self.roots:
+            raise ValueError(
+                "Set AGENT_EVA_SERVER_URL, AGENT_EVA_SHARED_TOKEN and at least one AGENT_EVA_WORKSPACE_ROOTS path"
+            )
+        if not all(path.exists() and path.is_dir() for path in self.roots):
+            raise ValueError("Every configured workspace root must exist and be a directory")
+
+    def allowed_workspace(self, workspace):
+        candidate = Path(workspace).expanduser().resolve()
+        for root in self.roots:
+            try:
+                candidate.relative_to(root)
+                return candidate
+            except ValueError:
+                continue
+        raise ValueError("Workspace is outside configured worker roots")
+
+    def register(self):
+        self.validate_config()
+        response = self.session.post(
+            f"{self.server_url}/api/v1/workers/register",
+            json={"worker_id": self.worker_id, "name": self.name, "metadata": self.metadata},
+            timeout=10,
+        )
+        response.raise_for_status()
+        return response.json()
+
+    def heartbeat(self):
+        response = self.session.post(
+            f"{self.server_url}/api/v1/workers/{self.worker_id}/heartbeat", timeout=10
+        )
+        response.raise_for_status()
+        return response.json()
+
+    def poll_once(self):
+        response = self.session.get(
+            f"{self.server_url}/api/v1/workers/{self.worker_id}/tasks/next", timeout=10
+        )
+        response.raise_for_status()
+        task = response.json().get("task")
+        if task is None:
+            return None
+        try:
+            if task["task_type"] != "ping":
+                raise ValueError("Unsupported task type in M0")
+            self.allowed_workspace(task["workspace"])
+            result = {
+                "message": "pong",
+                "worker_id": self.worker_id,
+                "workspace_validated": True,
+                "system": platform.system(),
+                "platform": platform.platform(),
+            }
+            status = "completed"
+        except Exception as exc:
+            result = {"error": str(exc)}
+            status = "failed"
+        response = self.session.post(
+            f"{self.server_url}/api/v1/tasks/result",
+            json={
+                "task_id": task["task_id"],
+                "worker_id": self.worker_id,
+                "status": status,
+                "result": result,
+            },
+            timeout=10,
+        )
+        response.raise_for_status()
+        return {"task_id": task["task_id"], "status": status, "result": result}
+
+    def run_forever(self, poll_seconds=3, heartbeat_seconds=15, registration_seconds=60):
+        self.validate_config()
+        print(f"Agent_Eva worker {self.worker_id} connecting to {self.server_url}")
+        registered = False
+        last_registration = 0.0
+        last_heartbeat = 0.0
+        while True:
+            try:
+                current = time.monotonic()
+                if not registered or current - last_registration >= registration_seconds:
+                    self.register()
+                    registered = True
+                    last_registration = current
+                    print(f"Worker registered: {self.worker_id}")
+                if current - last_heartbeat >= heartbeat_seconds:
+                    self.heartbeat()
+                    last_heartbeat = current
+                outcome = self.poll_once()
+                if outcome:
+                    print(outcome)
+            except requests.HTTPError as exc:
+                status_code = exc.response.status_code if exc.response is not None else None
+                if status_code == 404:
+                    # A server restart can clear an in-memory registration state only if
+                    # its database was replaced; register again on the next poll cycle.
+                    registered = False
+                print(f"HTTP error: {exc}")
+            except requests.RequestException as exc:
+                print(f"Network error: {exc}")
+            time.sleep(poll_seconds)

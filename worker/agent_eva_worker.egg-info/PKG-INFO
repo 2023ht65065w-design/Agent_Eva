@@ -1,0 +1,5 @@
+Metadata-Version: 2.4
+Name: agent-eva-worker
+Version: 0.2.0
+Requires-Python: >=3.10
+Requires-Dist: requests<3,>=2.32
