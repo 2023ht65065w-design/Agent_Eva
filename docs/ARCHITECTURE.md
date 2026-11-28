@@ -28,3 +28,8 @@ All environment variables use the `AGENT_EVA_` prefix. The server database defau
 ## Future milestones
 
 M1 adds a functional dashboard and stronger task lifecycle/observability. Later milestones add capability-aware scheduling, sandboxed tool execution, code editing, build/test/debug agents, AI model routing and engineering memory.
+
+
+## M1.0 dashboard increment
+
+The control plane serves a responsive same-origin browser dashboard from `/`. The dashboard authenticates with the existing shared bearer token and calls `GET /api/v1/overview`, `POST /api/v1/projects`, and `POST /api/v1/tasks`. The token is stored only in browser `sessionStorage`; this is a trusted-LAN prototype, not a replacement for TLS, per-worker credentials or a hardened identity provider. Dashboard functionality is deliberately limited to visibility, project registration and the harmless ping task.

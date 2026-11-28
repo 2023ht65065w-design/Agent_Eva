@@ -11,7 +11,7 @@ from .config import SHARED_TOKEN
 from .database import connect, init_db
 from .schemas import ProjectCreate, TaskCreate, TaskResult, WorkerRegister
 
-APP_VERSION = "0.2.0"
+APP_VERSION = "0.3.0"
 TASK_LEASE_SECONDS = 60
 
 @asynccontextmanager
@@ -42,25 +42,8 @@ def health():
 
 @app.get("/", response_class=HTMLResponse)
 def dashboard():
-    return """<!doctype html>
-<html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>
-<title>Agent_Eva · M0</title><style>
-:root{color-scheme:light dark;font-family:system-ui,-apple-system,Segoe UI,sans-serif}
-body{max-width:900px;margin:36px auto;padding:0 20px;line-height:1.55}
-header{padding:22px 24px;border:1px solid #8886;border-radius:16px;margin-bottom:18px}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px}
-.card{border:1px solid #8886;border-radius:14px;padding:18px}
-small{opacity:.75}a{margin-right:14px}code{overflow-wrap:anywhere}
-</style></head><body>
-<header><small>LOCAL-FIRST · DISTRIBUTED ENGINEERING PLATFORM</small><h1>Agent_Eva</h1>
-<p>M0 distributed foundation is running. This is the initial status page, not the full dashboard.</p></header>
-<div class='grid'>
-<section class='card'><h2>HP · Control plane</h2><p>FastAPI, task coordination and SQLite persistence.</p></section>
-<section class='card'><h2>HP · Local worker</h2><p>Run as a separate process and register with this server.</p></section>
-<section class='card'><h2>Alienware · Worker</h2><p>Connect from Ubuntu or Windows over the trusted private LAN.</p></section>
-</div><p><a href='/health'>Health check</a><a href='/docs'>API documentation</a></p>
-<p><small>M0 supports authenticated worker registration and harmless ping tasks only. Arbitrary command execution is disabled.</small></p>
-</body></html>"""
+    page = __import__("pathlib").Path(__file__).with_name("dashboard.html")
+    return page.read_text(encoding="utf-8")
 
 
 @app.post("/api/v1/workers/register")
@@ -210,3 +193,48 @@ def tasks(authorization: str | None = Header(default=None)):
         item["result"] = json.loads(item.pop("result_json")) if item["result_json"] else None
         output.append(item)
     return output
+
+
+@app.get("/api/v1/overview")
+def overview(authorization: str | None = Header(default=None)):
+    """Authenticated dashboard summary; worker liveness is derived from heartbeat age."""
+    authenticate(authorization)
+    cutoff = datetime.now(timezone.utc) - timedelta(seconds=45)
+    with connect() as db:
+        worker_rows = db.execute("SELECT * FROM workers ORDER BY name").fetchall()
+        project_rows = db.execute(
+            "SELECT p.*,w.name worker_name FROM projects p JOIN workers w USING(worker_id) ORDER BY p.created_at DESC"
+        ).fetchall()
+        task_rows = db.execute(
+            "SELECT t.*,p.name project_name,p.worker_id FROM tasks t JOIN projects p USING(project_id) ORDER BY t.created_at DESC LIMIT 100"
+        ).fetchall()
+    workers_out = []
+    for row in worker_rows:
+        item = dict(row)
+        item["metadata"] = json.loads(item.pop("metadata_json") or "{}")
+        try:
+            seen = datetime.fromisoformat(item["last_seen"])
+            if seen.tzinfo is None:
+                seen = seen.replace(tzinfo=timezone.utc)
+            item["effective_status"] = "online" if seen >= cutoff else "offline"
+        except (TypeError, ValueError):
+            item["effective_status"] = "unknown"
+        workers_out.append(item)
+    tasks_out = []
+    for row in task_rows:
+        item = dict(row)
+        item["result"] = json.loads(item.pop("result_json")) if item["result_json"] else None
+        tasks_out.append(item)
+    counts = {status: sum(1 for item in tasks_out if item["status"] == status)
+              for status in ("queued", "running", "completed", "failed")}
+    return {
+        "workers": workers_out,
+        "projects": [dict(row) for row in project_rows],
+        "tasks": tasks_out,
+        "counts": {
+            "workers_total": len(workers_out),
+            "workers_online": sum(1 for item in workers_out if item["effective_status"] == "online"),
+            "projects_total": len(project_rows),
+            "tasks": counts,
+        },
+    }

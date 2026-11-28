@@ -40,7 +40,7 @@ def test_health_and_landing_page(monkeypatch, tmp_path):
     c, _, _ = setup_client(monkeypatch, tmp_path)
     assert c.get("/health").json()["status"] == "ok"
     assert "Agent_Eva" in c.get("/").text
-    assert "not the full dashboard" in c.get("/").text
+    assert "Agent_Eva Control Center" in c.get("/").text
 
 
 def test_private_read_endpoints_require_auth(monkeypatch, tmp_path):
@@ -147,3 +147,18 @@ def test_migrates_earlier_m0_sqlite_schema(monkeypatch, tmp_path):
         task_columns = {row["name"] for row in db.execute("PRAGMA table_info(tasks)")}
     assert "metadata_json" in worker_columns
     assert {"started_at", "claimed_by", "lease_expires_at"}.issubset(task_columns)
+
+
+def test_dashboard_overview_requires_auth_and_returns_live_summary(monkeypatch, tmp_path):
+    c, _, _ = setup_client(monkeypatch, tmp_path)
+    assert c.get("/api/v1/overview").status_code == 401
+    register(c, metadata={"system": "Windows", "cpu_count": 20})
+    create_project(c)
+    response = c.get("/api/v1/overview", headers=hdr())
+    assert response.status_code == 200
+    body = response.json()
+    assert body["counts"]["workers_total"] == 1
+    assert body["counts"]["workers_online"] == 1
+    assert body["counts"]["projects_total"] == 1
+    assert body["workers"][0]["metadata"]["system"] == "Windows"
+    assert body["projects"][0]["project_id"] == "demo"

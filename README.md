@@ -243,3 +243,42 @@ The worker reports basic host metadata and installed tool availability for futur
 ## 11. Next milestone
 
 After M0 passes on the actual HP, Alienware and iPad environment, M1 will improve backend reliability, build the functional responsive dashboard, strengthen task lifecycle management, and expand audit/approval capabilities. AI inference is deliberately not part of M0; HP CPU and Alienware RTX 5060 GPU will be benchmarked before choosing a local model runtime.
+
+
+## 10. Simplified worker launchers
+
+The worker folder now includes convenience launchers:
+- `start_worker.sh` for Linux. It uses the token file at `~/.config/agent_eva/shared_token`.
+- `start_worker.ps1` for Windows PowerShell. It installs the Python environment on first run, asks for the HP shared token with hidden input, creates `C:\Users\<you>\Agent_Eva_Projects`, sets the worker configuration, and starts the worker.
+
+### Windows 11 — one-script launch
+
+1. Open PowerShell in the extracted `Agent_Eva_M0\worker` folder.
+2. Run:
+
+```powershell
+Set-ExecutionPolicy -Scope Process Bypass
+.\start_worker.ps1
+```
+
+3. When prompted, paste the same shared token stored on HP at `~/.config/agent_eva/shared_token`. The prompt hides the token. Do not paste it into chat or screenshots.
+4. Keep the PowerShell window open while the worker is running.
+
+The Windows launcher currently targets the HP server address `192.168.1.12`. If the HP LAN address changes, edit the `AGENT_EVA_SERVER_URL` value near the top of `start_worker.ps1`.
+
+
+## 12. M1.0 — Core Management Dashboard
+
+M1.0 adds a browser-based management dashboard at `/`. Enter the existing shared token in the browser to view workers, projects, recent tasks and task counts. The token is held in `sessionStorage` for the current browser tab session; use **Lock dashboard** to clear it. The dashboard refreshes every 10 seconds.
+
+The dashboard can register projects against a selected worker and queue the existing safe `ping` task. It does not yet enable arbitrary command execution, code editing, builds, tests, AI agents or approvals. Worker online/offline display is derived from the last heartbeat (45-second freshness window); it does not change the worker's stored registration record.
+
+The new authenticated `GET /api/v1/overview` endpoint provides the dashboard summary. Existing M0 API routes and SQLite tables are retained, so this update does not intentionally reset existing projects or task history. Back up the SQLite database before upgrading any live installation.
+
+### Upgrade existing HP server
+
+Stop the server with `Ctrl+C`, back up `server/agent_eva.db` (or the path configured by `AGENT_EVA_DB_PATH`), replace the server package with this M1.0 version, then run `./setup.sh` and `./run.sh` using the same `AGENT_EVA_SHARED_TOKEN`, host, port and database path as before. Keep the existing worker processes running if possible; restart them only if required.
+
+### M1.0 validation
+
+From the `server` directory, run `./setup.sh`, activate `.venv`, then run `python -m pytest -q`. The dashboard is served by the same FastAPI process and uses the existing authenticated API; it does not require a separate web server or cloud service.

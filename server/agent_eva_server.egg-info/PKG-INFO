@@ -1,6 +1,0 @@
-Metadata-Version: 2.4
-Name: agent-eva-server
-Version: 0.2.0
-Requires-Python: >=3.10
-Requires-Dist: fastapi<1,>=0.115
-Requires-Dist: uvicorn[standard]<1,>=0.30
