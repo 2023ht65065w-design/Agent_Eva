@@ -55,15 +55,29 @@ def init_db():
               result_json TEXT,
               claimed_by TEXT,
               lease_expires_at TEXT,
+              attempt_count INTEGER NOT NULL DEFAULT 0,
+              max_attempts INTEGER NOT NULL DEFAULT 2,
+              parent_task_id TEXT,
               FOREIGN KEY(project_id) REFERENCES projects(project_id)
+            );
+            CREATE TABLE IF NOT EXISTS task_events (
+              event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+              task_id TEXT NOT NULL,
+              event_type TEXT NOT NULL,
+              actor TEXT NOT NULL,
+              details_json TEXT NOT NULL DEFAULT '{}',
+              created_at TEXT NOT NULL,
+              FOREIGN KEY(task_id) REFERENCES tasks(task_id)
             );
             """
         )
-        # Upgrade databases created by earlier M0 prototypes without discarding data.
-        # Add columns before creating indexes that refer to them.
         _add_column_if_missing(db, "workers", "metadata_json", "TEXT NOT NULL DEFAULT '{}'" )
         _add_column_if_missing(db, "tasks", "started_at", "TEXT")
         _add_column_if_missing(db, "tasks", "claimed_by", "TEXT")
         _add_column_if_missing(db, "tasks", "lease_expires_at", "TEXT")
+        _add_column_if_missing(db, "tasks", "attempt_count", "INTEGER NOT NULL DEFAULT 0")
+        _add_column_if_missing(db, "tasks", "max_attempts", "INTEGER NOT NULL DEFAULT 2")
+        _add_column_if_missing(db, "tasks", "parent_task_id", "TEXT")
         db.execute("CREATE INDEX IF NOT EXISTS idx_tasks_project_status ON tasks(project_id, status, created_at)")
         db.execute("CREATE INDEX IF NOT EXISTS idx_tasks_lease ON tasks(status, lease_expires_at)")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_task_events_task ON task_events(task_id, event_id)")

@@ -40,7 +40,7 @@ def test_health_and_landing_page(monkeypatch, tmp_path):
     c, _, _ = setup_client(monkeypatch, tmp_path)
     assert c.get("/health").json()["status"] == "ok"
     assert "Agent_Eva" in c.get("/").text
-    assert "not the full dashboard" in c.get("/").text
+    assert "Agent_Eva Control Center" in c.get("/").text
 
 
 def test_private_read_endpoints_require_auth(monkeypatch, tmp_path):
@@ -137,6 +137,9 @@ def test_migrates_earlier_m0_sqlite_schema(monkeypatch, tmp_path):
           task_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, task_type TEXT NOT NULL,
           status TEXT NOT NULL, created_at TEXT NOT NULL, completed_at TEXT, result_json TEXT
         );
+        INSERT INTO workers(worker_id,name,status,last_seen) VALUES('legacy-worker','Legacy Worker','online','2026-01-01T00:00:00+00:00');
+        INSERT INTO projects(project_id,name,worker_id,workspace,created_at) VALUES('legacy-project','Legacy Project','legacy-worker','/tmp/legacy','2026-01-01T00:00:00+00:00');
+        INSERT INTO tasks(task_id,project_id,task_type,status,created_at) VALUES('legacy-task','legacy-project','ping','completed','2026-01-01T00:00:00+00:00');
         """
     )
     conn.close()
@@ -145,5 +148,80 @@ def test_migrates_earlier_m0_sqlite_schema(monkeypatch, tmp_path):
     with database.connect() as db:
         worker_columns = {row["name"] for row in db.execute("PRAGMA table_info(workers)")}
         task_columns = {row["name"] for row in db.execute("PRAGMA table_info(tasks)")}
+        worker_count = db.execute("SELECT COUNT(*) FROM workers WHERE worker_id='legacy-worker'").fetchone()[0]
+        project_count = db.execute("SELECT COUNT(*) FROM projects WHERE project_id='legacy-project'").fetchone()[0]
+        task_count = db.execute("SELECT COUNT(*) FROM tasks WHERE task_id='legacy-task'").fetchone()[0]
+        event_table = db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='task_events'").fetchone()
     assert "metadata_json" in worker_columns
-    assert {"started_at", "claimed_by", "lease_expires_at"}.issubset(task_columns)
+    assert {"started_at", "claimed_by", "lease_expires_at", "attempt_count", "max_attempts"}.issubset(task_columns)
+    assert (worker_count, project_count, task_count) == (1, 1, 1)
+    assert event_table is not None
+
+
+def test_dashboard_overview_requires_auth_and_returns_live_summary(monkeypatch, tmp_path):
+    c, _, _ = setup_client(monkeypatch, tmp_path)
+    assert c.get("/api/v1/overview").status_code == 401
+    register(c, metadata={"system": "Windows", "cpu_count": 20})
+    create_project(c)
+    response = c.get("/api/v1/overview", headers=hdr())
+    assert response.status_code == 200
+    body = response.json()
+    assert body["counts"]["workers_total"] == 1
+    assert body["counts"]["workers_online"] == 1
+    assert body["counts"]["projects_total"] == 1
+    assert body["workers"][0]["metadata"]["system"] == "Windows"
+    assert body["projects"][0]["project_id"] == "demo"
+
+
+def test_task_retry_and_cancel_endpoints(monkeypatch, tmp_path):
+    c, _, _ = setup_client(monkeypatch, tmp_path)
+    register(c)
+    create_project(c)
+
+    failed_id = c.post("/api/v1/tasks", headers=hdr(), json={"project_id": "demo", "task_type": "ping"}).json()["task_id"]
+    c.get(f"/api/v1/workers/hp-local/tasks/next", headers=hdr())
+    failed = c.post("/api/v1/tasks/result", headers=hdr(), json={
+        "task_id": failed_id, "worker_id": "hp-local", "status": "failed", "result": {"error": "simulated"}
+    })
+    assert failed.status_code == 200
+
+    retried = c.post(f"/api/v1/tasks/{failed_id}/retry", headers=hdr())
+    assert retried.status_code == 200
+    assert retried.json()["parent_task_id"] == failed_id
+    retried_task = next(t for t in c.get("/api/v1/tasks", headers=hdr()).json() if t["task_id"] == retried.json()["task_id"])
+    assert retried_task["status"] == "queued"
+
+    cancelled = c.post(f"/api/v1/tasks/{retried.json()['task_id']}/cancel", headers=hdr())
+    assert cancelled.status_code == 200
+    assert cancelled.json()["status"] == "cancelled"
+    assert c.post(f"/api/v1/tasks/{retried.json()['task_id']}/cancel", headers=hdr()).status_code == 409
+
+
+def test_task_lease_retry_limit_fails_task(monkeypatch, tmp_path):
+    c, _, database = setup_client(monkeypatch, tmp_path)
+    register(c)
+    create_project(c)
+    task_id = c.post("/api/v1/tasks", headers=hdr(), json={
+        "project_id": "demo", "task_type": "ping", "max_attempts": 1
+    }).json()["task_id"]
+    claimed = c.get("/api/v1/workers/hp-local/tasks/next", headers=hdr()).json()["task"]
+    assert claimed["attempt_count"] == 1
+    expired = (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat()
+    with database.connect() as db:
+        db.execute("UPDATE tasks SET lease_expires_at=? WHERE task_id=?", (expired, task_id))
+    response = c.get("/api/v1/workers/hp-local/tasks/next", headers=hdr())
+    assert response.json()["task"] is None
+    task = next(t for t in c.get("/api/v1/tasks", headers=hdr()).json() if t["task_id"] == task_id)
+    assert task["status"] == "failed"
+    assert "retry limit" in task["result"]["error"]
+
+
+def test_task_event_timeline(monkeypatch, tmp_path):
+    c, _, _ = setup_client(monkeypatch, tmp_path)
+    register(c)
+    create_project(c)
+    task_id = c.post("/api/v1/tasks", headers=hdr(), json={"project_id": "demo", "task_type": "ping"}).json()["task_id"]
+    c.get("/api/v1/workers/hp-local/tasks/next", headers=hdr())
+    events = c.get(f"/api/v1/tasks/{task_id}/events", headers=hdr())
+    assert events.status_code == 200
+    assert [event["event_type"] for event in events.json()] == ["queued", "claimed"]
