@@ -42,6 +42,7 @@ def init_db():
               worker_id TEXT NOT NULL,
               workspace TEXT NOT NULL,
               created_at TEXT NOT NULL,
+              worker_workspaces_json TEXT NOT NULL DEFAULT '{}',
               FOREIGN KEY(worker_id) REFERENCES workers(worker_id)
             );
             CREATE TABLE IF NOT EXISTS tasks (
@@ -58,6 +59,9 @@ def init_db():
               attempt_count INTEGER NOT NULL DEFAULT 0,
               max_attempts INTEGER NOT NULL DEFAULT 2,
               parent_task_id TEXT,
+              assigned_worker_id TEXT,
+              assignment_mode TEXT NOT NULL DEFAULT 'manual',
+              requirements_json TEXT NOT NULL DEFAULT '{}',
               FOREIGN KEY(project_id) REFERENCES projects(project_id)
             );
             CREATE TABLE IF NOT EXISTS task_events (
@@ -72,6 +76,19 @@ def init_db():
             """
         )
         _add_column_if_missing(db, "workers", "metadata_json", "TEXT NOT NULL DEFAULT '{}'" )
+        _add_column_if_missing(db, "projects", "worker_workspaces_json", "TEXT NOT NULL DEFAULT '{}'")
+        _add_column_if_missing(db, "tasks", "assigned_worker_id", "TEXT")
+        _add_column_if_missing(db, "tasks", "assignment_mode", "TEXT NOT NULL DEFAULT 'manual'")
+        _add_column_if_missing(db, "tasks", "requirements_json", "TEXT NOT NULL DEFAULT '{}'")
+        # Backfill legacy projects so their original worker/workspace remains schedulable.
+        import json
+        for project in db.execute(
+            "SELECT project_id,worker_id,workspace FROM projects WHERE worker_workspaces_json='{}' OR worker_workspaces_json IS NULL"
+        ).fetchall():
+            db.execute(
+                "UPDATE projects SET worker_workspaces_json=? WHERE project_id=?",
+                (json.dumps({project["worker_id"]: project["workspace"]}), project["project_id"]),
+            )
         _add_column_if_missing(db, "tasks", "started_at", "TEXT")
         _add_column_if_missing(db, "tasks", "claimed_by", "TEXT")
         _add_column_if_missing(db, "tasks", "lease_expires_at", "TEXT")

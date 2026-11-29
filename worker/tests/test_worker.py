@@ -92,3 +92,27 @@ def test_metadata_is_json_compatible():
     assert metadata["system"]
     assert metadata["python_version"]
     assert isinstance(metadata["available_tools"], dict)
+
+
+
+def test_capability_metadata_includes_resources_and_gpu(tmp_path):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    metadata = collect_host_metadata(str(root))
+    assert metadata["capabilities_version"] == 1
+    assert "memory_available_bytes" in metadata
+    assert "cpu_load_normalized" in metadata
+    assert "disk" in metadata
+    assert "gpu" in metadata
+    assert metadata["disk"]["free_bytes"] > 0
+
+
+def test_heartbeat_sends_refreshed_capability_metadata(tmp_path):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    fake = Fake()
+    worker = Worker("http://localhost:8765", "t", "hp-local", "HP Local", [str(root)], fake)
+    worker.heartbeat()
+    call = fake.calls[-1]
+    assert call[0] == "POST"
+    assert call[2]["json"]["metadata"]["capabilities_version"] == 1

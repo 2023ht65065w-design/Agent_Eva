@@ -150,11 +150,13 @@ def test_migrates_earlier_m0_sqlite_schema(monkeypatch, tmp_path):
         task_columns = {row["name"] for row in db.execute("PRAGMA table_info(tasks)")}
         worker_count = db.execute("SELECT COUNT(*) FROM workers WHERE worker_id='legacy-worker'").fetchone()[0]
         project_count = db.execute("SELECT COUNT(*) FROM projects WHERE project_id='legacy-project'").fetchone()[0]
+        legacy_workspace_map = db.execute("SELECT worker_workspaces_json FROM projects WHERE project_id='legacy-project'").fetchone()[0]
         task_count = db.execute("SELECT COUNT(*) FROM tasks WHERE task_id='legacy-task'").fetchone()[0]
         event_table = db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='task_events'").fetchone()
     assert "metadata_json" in worker_columns
-    assert {"started_at", "claimed_by", "lease_expires_at", "attempt_count", "max_attempts"}.issubset(task_columns)
+    assert {"started_at", "claimed_by", "lease_expires_at", "attempt_count", "max_attempts", "assigned_worker_id", "assignment_mode", "requirements_json"}.issubset(task_columns)
     assert (worker_count, project_count, task_count) == (1, 1, 1)
+    assert json.loads(legacy_workspace_map) == {"legacy-worker": "/tmp/legacy"}
     assert event_table is not None
 
 
@@ -225,3 +227,89 @@ def test_task_event_timeline(monkeypatch, tmp_path):
     events = c.get(f"/api/v1/tasks/{task_id}/events", headers=hdr())
     assert events.status_code == 200
     assert [event["event_type"] for event in events.json()] == ["queued", "claimed"]
+
+
+
+def test_heartbeat_refreshes_worker_capabilities(monkeypatch, tmp_path):
+    c, _, _ = setup_client(monkeypatch, tmp_path)
+    register(c, metadata={"system": "Linux", "memory_available_bytes": 1024})
+    response = c.post(
+        "/api/v1/workers/hp-local/heartbeat", headers=hdr(),
+        json={"metadata": {"system": "Linux", "memory_available_bytes": 4096,
+                           "available_tools": {"cmake": True}}},
+    )
+    assert response.status_code == 200
+    worker = c.get("/api/v1/workers", headers=hdr()).json()[0]
+    assert worker["metadata"]["memory_available_bytes"] == 4096
+    assert worker["metadata"]["available_tools"]["cmake"] is True
+
+
+def test_automatic_task_claim_uses_capabilities_and_worker_workspace(monkeypatch, tmp_path):
+    c, _, _ = setup_client(monkeypatch, tmp_path)
+    register(c, "hp-local", "HP", {"system": "Linux", "memory_available_bytes": 2_000_000_000,
+                                    "available_tools": {"cmake": True}, "nvidia_smi_path": None})
+    register(c, "alienware", "Alienware", {"system": "Windows", "memory_available_bytes": 8_000_000_000,
+                                           "available_tools": {"cmake": True}, "nvidia_smi_path": "nvidia-smi"})
+    project = c.post("/api/v1/projects", headers=hdr(), json={
+        "project_id": "multi", "name": "Multi worker project", "worker_id": "hp-local",
+        "workspace": "/home/dev/projects/multi",
+        "worker_workspaces": {"alienware": "C:/AgentEva/multi"},
+    })
+    assert project.status_code == 200
+    task = c.post("/api/v1/tasks", headers=hdr(), json={
+        "project_id": "multi", "task_type": "ping", "assignment_mode": "automatic",
+        "min_memory_bytes": 4_000_000_000, "required_tools": ["cmake"], "requires_nvidia": True,
+    }).json()
+    assert task["status"] == "queued"
+    # HP is online but does not meet RAM/GPU requirements.
+    assert c.get("/api/v1/workers/hp-local/tasks/next", headers=hdr()).json()["task"] is None
+    claimed = c.get("/api/v1/workers/alienware/tasks/next", headers=hdr()).json()["task"]
+    assert claimed["task_id"] == task["task_id"]
+    assert claimed["workspace"] == "C:/AgentEva/multi"
+    assert claimed["assigned_worker_id"] == "alienware"
+
+
+def test_manual_task_is_only_claimable_by_selected_project_worker(monkeypatch, tmp_path):
+    c, _, _ = setup_client(monkeypatch, tmp_path)
+    register(c, "hp-local", "HP", {"system": "Linux", "memory_bytes": 8_000_000_000})
+    register(c, "alienware", "Alienware", {"system": "Windows", "memory_bytes": 8_000_000_000})
+    c.post("/api/v1/projects", headers=hdr(), json={
+        "project_id": "multi", "name": "Multi", "worker_id": "hp-local",
+        "workspace": "/tmp/hp", "worker_workspaces": {"alienware": "C:/work"},
+    })
+    task = c.post("/api/v1/tasks", headers=hdr(), json={
+        "project_id": "multi", "task_type": "ping", "assignment_mode": "manual",
+    }).json()
+    assert c.get("/api/v1/workers/alienware/tasks/next", headers=hdr()).json()["task"] is None
+    claimed = c.get("/api/v1/workers/hp-local/tasks/next", headers=hdr()).json()["task"]
+    assert claimed["task_id"] == task["task_id"]
+    assert claimed["workspace"] == "/tmp/hp"
+
+
+def test_automatic_task_remains_queued_when_no_worker_meets_requirements(monkeypatch, tmp_path):
+    c, _, _ = setup_client(monkeypatch, tmp_path)
+    register(c, metadata={"system": "Linux", "memory_available_bytes": 1024,
+                          "available_tools": {"cmake": False}})
+    create_project(c)
+    task = c.post("/api/v1/tasks", headers=hdr(), json={
+        "project_id": "demo", "assignment_mode": "automatic",
+        "min_memory_bytes": 100_000, "required_tools": ["cmake"],
+    }).json()
+    assert c.get("/api/v1/workers/hp-local/tasks/next", headers=hdr()).json()["task"] is None
+    row = next(t for t in c.get("/api/v1/tasks", headers=hdr()).json() if t["task_id"] == task["task_id"])
+    assert row["status"] == "queued"
+    assert row["assigned_worker_id"] is None
+
+
+def test_project_worker_workspace_mapping_is_migrated_and_returned(monkeypatch, tmp_path):
+    c, _, _ = setup_client(monkeypatch, tmp_path)
+    register(c, "hp-local", "HP")
+    register(c, "alienware", "Alienware")
+    response = c.post("/api/v1/projects", headers=hdr(), json={
+        "project_id": "mapped", "name": "Mapped", "worker_id": "hp-local",
+        "workspace": "/tmp/hp", "worker_workspaces": {"alienware": "C:/mapped"},
+    })
+    assert response.status_code == 200
+    project = c.get("/api/v1/projects", headers=hdr()).json()[0]
+    assert project["worker_workspaces"]["hp-local"] == "/tmp/hp"
+    assert project["worker_workspaces"]["alienware"] == "C:/mapped"
