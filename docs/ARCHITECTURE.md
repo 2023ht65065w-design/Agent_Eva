@@ -1,35 +1,42 @@
-# Agent_Eva M0 architecture notes
+# Agent_Eva architecture baseline — M1.1
 
-## Roles
+## Node roles
 
-- **HP / Ubuntu:** FastAPI control plane, SQLite metadata and task queue, browser status page, plus a separately running local Python worker.
-- **Alienware / Ubuntu or Windows 11:** portable Python worker with an OS-specific local workspace. The worker initiates authenticated requests to HP.
-- **iPad:** browser client for the M0 landing page and API connectivity. The full interactive dashboard is planned for M1.
+- **HP Ubuntu:** FastAPI control plane, SQLite database, browser dashboard and a separately running local worker.
+- **Alienware:** independently running worker on Windows 11 or Ubuntu; it initiates authenticated requests to the HP control plane.
+- **iPad:** browser dashboard client over the trusted private LAN.
+- **Future nodes:** may register as workers without changing the control-plane/worker communication model.
 
-## Boundaries
+## Server components
 
-- The server and worker are separate processes, including on HP.
-- Worker IDs are explicit and unique per machine/OS instance.
-- Projects are assigned to a worker and constrained to that worker's configured workspace roots.
-- M0 supports only the harmless built-in `ping` task. No arbitrary shell, source writes, builds or tests are available.
+- FastAPI REST API for health, worker registration/heartbeat, projects, tasks, task events and dashboard overview.
+- SQLite persistence using WAL, foreign keys, busy timeout and additive schema migrations.
+- Atomic task claiming with expiring leases.
+- Bounded lease retry policy: per-task `attempt_count` and `max_attempts` (1–5, default 2).
+- Task event history persisted in `task_events`.
+- Dashboard served by the same backend API.
 
-## Communication and persistence
+## Worker components
 
-- Authenticated REST API with worker-initiated polling/heartbeat.
-- SQLite stores workers, projects and task lifecycle state.
-- Task claims are atomic and use expiring leases; stale claims can return to `queued` after the lease expires.
-- Worker registration carries basic OS, CPU, memory and detected development-tool metadata. Scheduling does not yet use those capabilities.
-- The shared bearer token is a prototype mechanism for a trusted private LAN only. Production-grade per-worker credentials and TLS remain future hardening work.
+- Cross-platform Python worker.
+- Worker-initiated authenticated registration, heartbeat and task polling.
+- Host metadata collection (OS, CPU count/model, memory, Python, selected development tools and NVIDIA utility availability).
+- Workspace-root path validation before executing the built-in ping task.
 
-## Configuration
+## Task lifecycle
 
-All environment variables use the `AGENT_EVA_` prefix. The server database defaults to `server/agent_eva.db` and can be relocated with `AGENT_EVA_DB_PATH`. The server bind address and port are `AGENT_EVA_HOST` and `AGENT_EVA_PORT`.
+`queued -> running -> completed | failed`
 
-## Future milestones
+A worker lease expiry returns a task to `queued` while attempts remain; when the maximum attempt count is reached, the scheduler marks it failed. A dashboard retry creates a new queued task with `parent_task_id`. A queued task may be cancelled. Running cancellation is deliberately unavailable until the worker protocol supports cooperative cancellation.
 
-M1 adds a functional dashboard and stronger task lifecycle/observability. Later milestones add capability-aware scheduling, sandboxed tool execution, code editing, build/test/debug agents, AI model routing and engineering memory.
+## Security and safety boundary
 
+- Shared bearer token is an initial trusted-LAN prototype credential.
+- Workers initiate outbound requests; the server does not remote-shell into workers.
+- Workspace validation is a guardrail, not a sandbox.
+- Only the built-in `ping` task is supported. No arbitrary shell commands, source writes, builds, tests or deployments.
+- Do not expose the server to the public internet or configure router port forwarding.
 
-## M1.0 dashboard increment
+## Runtime operations
 
-The control plane serves a responsive same-origin browser dashboard from `/`. The dashboard authenticates with the existing shared bearer token and calls `GET /api/v1/overview`, `POST /api/v1/projects`, and `POST /api/v1/tasks`. The token is stored only in browser `sessionStorage`; this is a trusted-LAN prototype, not a replacement for TLS, per-worker credentials or a hardened identity provider. Dashboard functionality is deliberately limited to visibility, project registration and the harmless ping task.
+The repository-root `agent_eva.sh` is the Ubuntu command center for setup, token initialization, server start, HP worker start, tests and health checks. The Windows worker launcher prompts for the HP LAN IP and shared token at startup.

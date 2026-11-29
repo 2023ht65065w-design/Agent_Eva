@@ -19,6 +19,7 @@ class ProjectCreate(BaseModel):
 class TaskCreate(BaseModel):
     project_id: str = Field(min_length=1, max_length=100)
     task_type: str = "ping"
+    max_attempts: int = Field(default=2, ge=1, le=5)
 
 
 class TaskResult(BaseModel):
