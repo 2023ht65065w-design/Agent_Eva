@@ -9,9 +9,9 @@ from fastapi.responses import HTMLResponse
 
 from .config import SHARED_TOKEN
 from .database import connect, init_db
-from .schemas import ProjectCreate, TaskCreate, TaskResult, WorkerHeartbeat, WorkerRegister
+from .schemas import ProjectCreate, ProjectUpdate, WorkspaceMapping, TaskCreate, TaskResult, WorkerHeartbeat, WorkerRegister
 
-APP_VERSION = "0.5.0"
+APP_VERSION = "0.6.0"
 TASK_LEASE_SECONDS = 60
 WORKER_ONLINE_SECONDS = 45
 
@@ -82,6 +82,15 @@ def serialize_worker(row):
 def serialize_project(row):
     item = dict(row)
     item["worker_workspaces"] = json.loads(item.pop("worker_workspaces_json", "{}") or "{}")
+    item.pop("primary_worker_metadata_json", None)
+    item.pop("validation_worker_id", None)
+    item["workspace_validation"] = {}
+    with connect() as db:
+        for worker_id in item["worker_workspaces"]:
+            worker = db.execute("SELECT metadata_json FROM workers WHERE worker_id=?", (worker_id,)).fetchone()
+            metadata = json.loads(worker["metadata_json"] or "{}") if worker else {}
+            result = (metadata.get("workspace_validation") or {}).get(item["project_id"])
+            item["workspace_validation"][worker_id] = result or {"status": "not_checked"}
     return item
 
 
@@ -133,7 +142,16 @@ def heartbeat(worker_id: str, body: WorkerHeartbeat | None = None, authorization
             cur = db.execute("UPDATE workers SET status='online',last_seen=?,metadata_json=? WHERE worker_id=?", (now(), metadata_json, worker_id))
         if cur.rowcount == 0:
             raise HTTPException(404, "Worker not registered")
-    return {"worker_id": worker_id, "status": "online"}
+        checks = db.execute(
+            """SELECT project_id, worker_workspaces_json FROM projects
+               WHERE status='active' ORDER BY name"""
+        ).fetchall()
+        workspace_checks = []
+        for project in checks:
+            mapping = json.loads(project["worker_workspaces_json"] or "{}")
+            if worker_id in mapping:
+                workspace_checks.append({"project_id": project["project_id"], "workspace": mapping[worker_id]})
+    return {"worker_id": worker_id, "status": "online", "workspace_checks": workspace_checks}
 
 
 @app.get("/api/v1/workers")
@@ -172,10 +190,152 @@ def projects(authorization: str | None = Header(default=None)):
     authenticate(authorization)
     with connect() as db:
         rows = db.execute(
-            """SELECT p.*,w.name worker_name FROM projects p
-               JOIN workers w USING(worker_id) ORDER BY created_at DESC"""
+            """SELECT p.*,w.name worker_name,w.metadata_json primary_worker_metadata_json,
+                      w.worker_id validation_worker_id
+               FROM projects p JOIN workers w USING(worker_id)
+               ORDER BY p.created_at DESC"""
         ).fetchall()
     return [serialize_project(row) for row in rows]
+
+
+@app.get("/api/v1/projects/{project_id}")
+def project_detail(project_id: str, authorization: str | None = Header(default=None)):
+    authenticate(authorization)
+    with connect() as db:
+        row = db.execute(
+            """SELECT p.*,w.name worker_name,w.metadata_json primary_worker_metadata_json,
+                      w.worker_id validation_worker_id
+               FROM projects p JOIN workers w USING(worker_id) WHERE p.project_id=?""",
+            (project_id,),
+        ).fetchone()
+    if row is None:
+        raise HTTPException(404, "Project not found")
+    return serialize_project(row)
+
+
+@app.patch("/api/v1/projects/{project_id}")
+def update_project(project_id: str, body: ProjectUpdate, authorization: str | None = Header(default=None)):
+    authenticate(authorization)
+    changes = body.model_dump(exclude_unset=True)
+    if not changes:
+        raise HTTPException(400, "No project fields supplied")
+    with connect() as db:
+        project = db.execute("SELECT * FROM projects WHERE project_id=?", (project_id,)).fetchone()
+        if project is None:
+            raise HTTPException(404, "Project not found")
+        if project["status"] != "active":
+            raise HTTPException(409, "Archived projects must be restored before editing")
+        name = changes.get("name", project["name"])
+        worker_id = changes.get("worker_id", project["worker_id"])
+        if worker_id != project["worker_id"] and "workspace" not in changes:
+            raise HTTPException(400, "Provide the new worker's workspace when changing the primary worker")
+        workspace = changes.get("workspace", project["workspace"])
+        mapping = json.loads(project["worker_workspaces_json"] or "{}")
+        if worker_id not in {r["worker_id"] for r in db.execute("SELECT worker_id FROM workers")}:
+            raise HTTPException(404, "Selected worker is not registered")
+        if worker_id != project["worker_id"]:
+            mapping.setdefault(project["worker_id"], project["workspace"])
+        mapping[worker_id] = workspace
+        db.execute(
+            """UPDATE projects SET name=?,worker_id=?,workspace=?,worker_workspaces_json=?,
+                      updated_at=? WHERE project_id=?""",
+            (name, worker_id, workspace, json.dumps(mapping), now(), project_id),
+        )
+    return {"project_id": project_id, "status": "updated"}
+
+
+@app.post("/api/v1/projects/{project_id}/archive")
+def archive_project(project_id: str, authorization: str | None = Header(default=None)):
+    authenticate(authorization)
+    with connect() as db:
+        cur = db.execute(
+            "UPDATE projects SET status='archived',archived_at=?,updated_at=? WHERE project_id=? AND status='active'",
+            (now(), now(), project_id),
+        )
+        if cur.rowcount == 0:
+            row = db.execute("SELECT status FROM projects WHERE project_id=?", (project_id,)).fetchone()
+            if row is None:
+                raise HTTPException(404, "Project not found")
+            raise HTTPException(409, "Project is already archived")
+    return {"project_id": project_id, "status": "archived"}
+
+
+@app.post("/api/v1/projects/{project_id}/restore")
+def restore_project(project_id: str, authorization: str | None = Header(default=None)):
+    authenticate(authorization)
+    with connect() as db:
+        cur = db.execute(
+            "UPDATE projects SET status='active',archived_at=NULL,updated_at=? WHERE project_id=? AND status='archived'",
+            (now(), project_id),
+        )
+        if cur.rowcount == 0:
+            row = db.execute("SELECT status FROM projects WHERE project_id=?", (project_id,)).fetchone()
+            if row is None:
+                raise HTTPException(404, "Project not found")
+            raise HTTPException(409, "Project is already active")
+    return {"project_id": project_id, "status": "active"}
+
+
+@app.delete("/api/v1/projects/{project_id}")
+def delete_project(project_id: str, authorization: str | None = Header(default=None)):
+    authenticate(authorization)
+    with connect() as db:
+        row = db.execute("SELECT project_id FROM projects WHERE project_id=?", (project_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "Project not found")
+        task_count = db.execute("SELECT COUNT(*) FROM tasks WHERE project_id=?", (project_id,)).fetchone()[0]
+        if task_count:
+            raise HTTPException(409, "Project has task history; archive it instead of deleting")
+        db.execute("DELETE FROM projects WHERE project_id=?", (project_id,))
+    return {"project_id": project_id, "status": "deleted"}
+
+
+@app.put("/api/v1/projects/{project_id}/workspaces/{worker_id}")
+def set_project_workspace(project_id: str, worker_id: str, body: WorkspaceMapping,
+                          authorization: str | None = Header(default=None)):
+    authenticate(authorization)
+    with connect() as db:
+        project = db.execute("SELECT * FROM projects WHERE project_id=?", (project_id,)).fetchone()
+        if project is None:
+            raise HTTPException(404, "Project not found")
+        if project["status"] != "active":
+            raise HTTPException(409, "Restore the project before changing workspaces")
+        if not db.execute("SELECT 1 FROM workers WHERE worker_id=?", (worker_id,)).fetchone():
+            raise HTTPException(404, "Worker not registered")
+        mapping = json.loads(project["worker_workspaces_json"] or "{}")
+        mapping[worker_id] = body.workspace.strip()
+        db.execute("UPDATE projects SET worker_workspaces_json=?,updated_at=? WHERE project_id=?",
+                   (json.dumps(mapping), now(), project_id))
+    return {"project_id": project_id, "worker_id": worker_id, "workspace": body.workspace.strip(), "status": "mapped"}
+
+
+@app.delete("/api/v1/projects/{project_id}/workspaces/{worker_id}")
+def remove_project_workspace(project_id: str, worker_id: str,
+                             authorization: str | None = Header(default=None)):
+    authenticate(authorization)
+    with connect() as db:
+        project = db.execute("SELECT * FROM projects WHERE project_id=?", (project_id,)).fetchone()
+        if project is None:
+            raise HTTPException(404, "Project not found")
+        if worker_id == project["worker_id"]:
+            raise HTTPException(409, "The primary worker mapping cannot be removed; change the primary worker first")
+        mapping = json.loads(project["worker_workspaces_json"] or "{}")
+        if worker_id not in mapping:
+            raise HTTPException(404, "Workspace mapping not found")
+        del mapping[worker_id]
+        db.execute("UPDATE projects SET worker_workspaces_json=?,updated_at=? WHERE project_id=?",
+                   (json.dumps(mapping), now(), project_id))
+    return {"project_id": project_id, "worker_id": worker_id, "status": "mapping_removed"}
+
+
+@app.post("/api/v1/projects/{project_id}/workspaces/validate")
+def request_workspace_validation(project_id: str, authorization: str | None = Header(default=None)):
+    authenticate(authorization)
+    with connect() as db:
+        if not db.execute("SELECT 1 FROM projects WHERE project_id=?", (project_id,)).fetchone():
+            raise HTTPException(404, "Project not found")
+    return {"project_id": project_id, "status": "pending",
+            "message": "Workers will validate their mapped paths on their next heartbeat."}
 
 
 @app.post("/api/v1/tasks")
@@ -190,6 +350,8 @@ def create_task(body: TaskCreate, authorization: str | None = Header(default=Non
         project = db.execute("SELECT * FROM projects WHERE project_id=?", (body.project_id,)).fetchone()
         if project is None:
             raise HTTPException(404, "Project not found")
+        if project["status"] != "active":
+            raise HTTPException(409, "Archived projects cannot receive new tasks")
         workspaces = json.loads(project["worker_workspaces_json"] or "{}")
         assigned_worker = None
         if body.assignment_mode == "manual":
@@ -307,6 +469,9 @@ def retry_task(task_id: str, authorization: str | None = Header(default=None)):
             raise HTTPException(404, "Task not found")
         if old["status"] not in {"failed", "cancelled"}:
             raise HTTPException(409, "Only failed or cancelled tasks can be retried")
+        project_state = db.execute("SELECT status FROM projects WHERE project_id=?", (old["project_id"],)).fetchone()
+        if project_state and project_state["status"] != "active":
+            raise HTTPException(409, "Restore the project before retrying its tasks")
         db.execute(
             """INSERT INTO tasks(task_id,project_id,task_type,status,created_at,max_attempts,parent_task_id,
                assigned_worker_id,assignment_mode,requirements_json)
@@ -368,7 +533,9 @@ def overview(authorization: str | None = Header(default=None)):
     with connect() as db:
         worker_rows = db.execute("SELECT * FROM workers ORDER BY name").fetchall()
         project_rows = db.execute(
-            "SELECT p.*,w.name worker_name FROM projects p JOIN workers w USING(worker_id) ORDER BY p.created_at DESC"
+            """SELECT p.*,w.name worker_name,w.metadata_json primary_worker_metadata_json,
+                      w.worker_id validation_worker_id
+               FROM projects p JOIN workers w USING(worker_id) ORDER BY p.created_at DESC"""
         ).fetchall()
         task_rows = db.execute(
             """SELECT t.*,p.name project_name,p.worker_id FROM tasks t JOIN projects p USING(project_id)

@@ -1,11 +1,11 @@
-# Agent_Eva — M1.2 Distributed Worker Management
+# Agent_Eva — M1.3 Project & Workspace Management
 
 **Architecture:** local-first distributed engineering platform  
 **Control plane:** HP Ubuntu laptop  
 **Workers:** HP Ubuntu local worker and Alienware Windows/Ubuntu worker  
 **Dashboard:** browser on HP, Alienware or iPad over the trusted private LAN
 
-M1.2 adds worker capability discovery, lightweight resource snapshots, per-worker project workspace mappings, and capability-aware manual/automatic task assignment. It preserves M1.1 reliability features and the frozen HP-control-plane / worker-initiated architecture.
+M1.3 adds project lifecycle management, worker-specific workspace mapping management, worker-confirmed workspace validation, and safe project archival/deletion. It preserves M1.2 capability-aware worker scheduling and the frozen architecture. It preserves M1.1 reliability features and the frozen HP-control-plane / worker-initiated architecture.
 
 > **Safety boundary remains unchanged:** workers execute only the built-in `ping` task. No arbitrary shell execution, source editing, build/test execution or deployment is enabled in this release. Workspace path validation is a guardrail, not a security sandbox.
 
@@ -132,7 +132,18 @@ This is a mandatory architecture constraint for future AI-agent roles and orches
 
 M1.2 does not yet introduce AI agent roles or model inference. See `docs/AGENT_EXECUTION_POLICY.md`.
 
-## 8. M1.2 limitations
+## 8. M1.3 project and workspace management
+
+- Projects can be created, inspected, renamed, reassigned to a registered primary worker, archived and restored.
+- A project can have a distinct absolute workspace path on each registered worker. Mappings can be added or removed; the primary worker mapping cannot be removed until the primary worker is changed.
+- Workspace validation is worker-confirmed. The server sends each worker its mapped project paths during heartbeat; the worker verifies that each path is inside its configured workspace roots, exists as a directory and is readable/writable. Results return on the next heartbeat.
+- Validation is advisory and time-sensitive. A path can become unavailable after validation; task execution still performs its own workspace-root guard.
+- A project with task history cannot be hard-deleted. Archive it instead, preserving task history. Archived projects cannot receive new tasks or workspace changes until restored.
+- Project database changes use additive migrations; existing M0/M1 projects and tasks are retained.
+
+The dashboard provides project details, archive/restore, worker mapping, path-validation requests and guarded delete actions.
+
+## 9. M1.2 limitations
 
 - Only `ping` tasks are supported.
 - Automatic assignment is pull-based: eligible workers compete to claim queued work; it is not a predictive performance optimizer.
@@ -158,7 +169,18 @@ Or run a single suite:
 (cd worker && .venv/bin/python -m pytest -v)
 ```
 
-## 8. M1.2 limitations
+## 8. M1.3 project and workspace management
+
+- Projects can be created, inspected, renamed, reassigned to a registered primary worker, archived and restored.
+- A project can have a distinct absolute workspace path on each registered worker. Mappings can be added or removed; the primary worker mapping cannot be removed until the primary worker is changed.
+- Workspace validation is worker-confirmed. The server sends each worker its mapped project paths during heartbeat; the worker verifies that each path is inside its configured workspace roots, exists as a directory and is readable/writable. Results return on the next heartbeat.
+- Validation is advisory and time-sensitive. A path can become unavailable after validation; task execution still performs its own workspace-root guard.
+- A project with task history cannot be hard-deleted. Archive it instead, preserving task history. Archived projects cannot receive new tasks or workspace changes until restored.
+- Project database changes use additive migrations; existing M0/M1 projects and tasks are retained.
+
+The dashboard provides project details, archive/restore, worker mapping, path-validation requests and guarded delete actions.
+
+## 9. M1.2 limitations
 
 - Only `ping` tasks are supported.
 - Running-task cancellation is not offered because the current worker protocol has no cooperative cancellation channel.

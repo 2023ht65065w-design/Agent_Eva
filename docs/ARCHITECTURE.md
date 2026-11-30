@@ -1,4 +1,4 @@
-# Agent_Eva architecture baseline — M1.2
+# Agent_Eva architecture baseline — M1.3
 
 ## Node roles
 
@@ -65,3 +65,14 @@ This is a mandatory constraint for every future AI-agent runtime, orchestration 
 - This policy governs AI-agent concurrency, not the number of registered worker machines. Multiple worker processes may remain connected for heartbeat and capability reporting; this does not authorize parallel AI-agent execution.
 
 M1.2 does not introduce AI agent roles or inference. The strict policy is recorded now so later milestones cannot implement parallel Manager/Developer/Tester agents by accident.
+
+
+## M1.3 project and workspace lifecycle
+
+- Projects have `active` or `archived` status, update timestamps and archive timestamps.
+- Project name, primary worker and primary workspace are editable. Project IDs remain stable.
+- Worker-specific workspace mappings are managed independently while retaining the primary mapping invariant.
+- Worker heartbeat responses carry the mapped project paths that worker should validate. The worker confirms root containment, directory existence and read/write access; the result is returned in its next heartbeat metadata.
+- Validation results are observations, not guarantees. The worker rechecks the workspace boundary immediately before a task.
+- Hard deletion is blocked when task history exists. Archiving preserves all related task and event records.
+- Schema changes are additive and preserve existing project/task records.

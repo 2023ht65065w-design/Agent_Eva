@@ -37,3 +37,13 @@ class TaskResult(BaseModel):
     worker_id: str = Field(min_length=1, max_length=100)
     status: str
     result: dict[str, Any] = Field(default_factory=dict)
+
+
+class ProjectUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    worker_id: str | None = Field(default=None, min_length=1, max_length=100)
+    workspace: str | None = Field(default=None, min_length=1, max_length=1000)
+
+
+class WorkspaceMapping(BaseModel):
+    workspace: str = Field(min_length=1, max_length=1000)

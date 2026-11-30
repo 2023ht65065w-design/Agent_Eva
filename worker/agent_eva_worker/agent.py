@@ -141,6 +141,8 @@ class Worker:
         self.session = session or requests.Session()
         self.session.headers.update({"Authorization": f"Bearer {self.token}"})
         self.metadata = collect_host_metadata(self.roots[0] if self.roots else None)
+        self.metadata["workspace_roots"] = [str(p) for p in self.roots]
+        self._workspace_validation = {}
         self._gpu_metadata_cache = self.metadata.get("gpu")
         self._gpu_metadata_checked_at = time.monotonic()
 
@@ -183,12 +185,34 @@ class Worker:
                 self.roots[0] if self.roots else None,
                 gpu_metadata=self._gpu_metadata_cache,
             )
+        self.metadata["workspace_roots"] = [str(p) for p in self.roots]
+        self.metadata["workspace_validation"] = self._workspace_validation
         response = self.session.post(
             f"{self.server_url}/api/v1/workers/{self.worker_id}/heartbeat",
             json={"metadata": self.metadata}, timeout=10
         )
         response.raise_for_status()
-        return response.json()
+        body = response.json()
+        checks = body.get("workspace_checks", [])
+        updated = {}
+        for check in checks:
+            project_id = check.get("project_id")
+            path = check.get("workspace", "")
+            try:
+                candidate = self.allowed_workspace(path)
+                exists = candidate.is_dir()
+                accessible = exists and os.access(candidate, os.R_OK | os.W_OK)
+                updated[project_id] = {
+                    "workspace": str(candidate), "exists": exists,
+                    "accessible": accessible, "checked_at": time.time()
+                }
+            except (OSError, ValueError) as exc:
+                updated[project_id] = {
+                    "workspace": path, "exists": False, "accessible": False,
+                    "error": str(exc), "checked_at": time.time()
+                }
+        self._workspace_validation = updated
+        return body
 
     def poll_once(self):
         response = self.session.get(

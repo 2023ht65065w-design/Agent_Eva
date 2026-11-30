@@ -116,3 +116,18 @@ def test_heartbeat_sends_refreshed_capability_metadata(tmp_path):
     call = fake.calls[-1]
     assert call[0] == "POST"
     assert call[2]["json"]["metadata"]["capabilities_version"] == 1
+
+
+def test_heartbeat_validates_mapped_workspace_paths(tmp_path):
+    root = tmp_path / "workspace-root"
+    project_dir = root / "demo"
+    project_dir.mkdir(parents=True)
+    fake = Fake()
+    fake.post = lambda url, **kwargs: Resp({
+        "status": "online",
+        "workspace_checks": [{"project_id": "demo", "workspace": str(project_dir)}]
+    })
+    worker = Worker("http://localhost:8765", "t", "hp-local", "HP Local", [str(root)], fake)
+    worker.heartbeat()
+    assert worker._workspace_validation["demo"]["exists"] is True
+    assert worker._workspace_validation["demo"]["accessible"] is True
