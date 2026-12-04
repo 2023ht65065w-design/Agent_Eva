@@ -1,4 +1,4 @@
-# Agent_Eva architecture baseline — M1.1
+# Agent_Eva architecture baseline — M1.3
 
 ## Node roles
 
@@ -40,3 +40,39 @@ A worker lease expiry returns a task to `queued` while attempts remain; when the
 ## Runtime operations
 
 The repository-root `agent_eva.sh` is the Ubuntu command center for setup, token initialization, server start, HP worker start, tests and health checks. The Windows worker launcher prompts for the HP LAN IP and shared token at startup.
+
+
+## M1.2 worker capability and scheduling extensions
+
+- Workers report versioned capabilities and lightweight resource snapshots during registration and heartbeat: CPU count/model/load, total and available RAM, workspace-volume disk capacity, GPU detection/details, OS and available development tools.
+- Project workspaces may be registered per worker using `worker_workspaces`; the original primary `worker_id` and `workspace` fields remain supported for backward compatibility.
+- Tasks support manual assignment to a project worker or automatic pull-based assignment to an online, eligible worker with a registered workspace for that project.
+- Automatic assignment evaluates minimum available RAM, required tools and NVIDIA availability. Workers that do not satisfy the requirements leave the task queued.
+- Worker-initiated polling and authenticated communication remain unchanged. No server-initiated remote execution is introduced.
+- M1.2 continues to execute only the built-in `ping` task.
+
+## Strict AI-agent execution policy (architecture constraint)
+
+This is a mandatory constraint for every future AI-agent runtime, orchestration service and agent handoff implementation:
+
+- `MAX_ACTIVE_AI_AGENTS = 1` globally across the entire Agent_Eva platform.
+- AI agents (including Manager, Developer and Tester roles) execute sequentially; parallel agent execution is prohibited.
+- At any moment, at most one AI agent may perform inference, tool use or task execution.
+- Inactive agents must be suspended/idle and must not run background loops, inference, polling or other resource-consuming work.
+- Agent handoff must release the global execution permit before another agent acquires it.
+- The global permit must be coordinated centrally and persisted/leased safely so multiple worker machines cannot independently activate agents.
+- Agent state and handoff context must be persisted so a suspended agent can resume without remaining active in memory.
+- This policy governs AI-agent concurrency, not the number of registered worker machines. Multiple worker processes may remain connected for heartbeat and capability reporting; this does not authorize parallel AI-agent execution.
+
+M1.2 does not introduce AI agent roles or inference. The strict policy is recorded now so later milestones cannot implement parallel Manager/Developer/Tester agents by accident.
+
+
+## M1.3 project and workspace lifecycle
+
+- Projects have `active` or `archived` status, update timestamps and archive timestamps.
+- Project name, primary worker and primary workspace are editable. Project IDs remain stable.
+- Worker-specific workspace mappings are managed independently while retaining the primary mapping invariant.
+- Worker heartbeat responses carry the mapped project paths that worker should validate. The worker confirms root containment, directory existence and read/write access; the result is returned in its next heartbeat metadata.
+- Validation results are observations, not guarantees. The worker rechecks the workspace boundary immediately before a task.
+- Hard deletion is blocked when task history exists. Archiving preserves all related task and event records.
+- Schema changes are additive and preserve existing project/task records.

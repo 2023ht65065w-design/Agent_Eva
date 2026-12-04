@@ -51,8 +51,66 @@ def _memory_bytes():
     return None
 
 
-def collect_host_metadata():
-    tool_names = ("python3", "python", "git", "cmake", "ninja", "gcc", "g++", "clang", "clang++")
+
+def _memory_available_bytes():
+    if os.name == "nt":
+        class MemoryStatus(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+        try:
+            status = MemoryStatus()
+            status.dwLength = ctypes.sizeof(status)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return int(status.ullAvailPhys)
+        except (AttributeError, OSError):
+            return None
+    if hasattr(os, "sysconf"):
+        try:
+            return int(os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE"))
+        except (ValueError, OSError, AttributeError):
+            return None
+    return None
+
+
+def _cpu_load():
+    try:
+        if hasattr(os, "getloadavg"):
+            return round(os.getloadavg()[0] / max(os.cpu_count() or 1, 1), 3)
+    except (OSError, AttributeError):
+        pass
+    return None
+
+
+def _gpu_metadata():
+    executable = shutil.which("nvidia-smi")
+    if not executable:
+        return {"available": False, "vendor": None, "name": None, "memory_total_bytes": None}
+    try:
+        import subprocess
+        result = subprocess.run(
+            [executable, "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=2, check=True,
+        )
+        name, memory_mb = [part.strip() for part in result.stdout.strip().splitlines()[0].split(",", 1)]
+        return {"available": True, "vendor": "NVIDIA", "name": name,
+                "memory_total_bytes": int(float(memory_mb) * 1024 * 1024)}
+    except Exception:
+        return {"available": False, "vendor": "NVIDIA", "name": None, "memory_total_bytes": None}
+
+def collect_host_metadata(workspace_root=None, gpu_metadata=None):
+    tool_names = ("python3", "python", "git", "cmake", "ninja", "gcc", "g++", "clang", "clang++", "pytest", "node", "npm")
+    disk = None
+    if workspace_root:
+        try:
+            usage = shutil.disk_usage(workspace_root)
+            disk = {"total_bytes": usage.total, "free_bytes": usage.free}
+        except OSError:
+            disk = None
     return {
         "platform": platform.platform(),
         "system": platform.system(),
@@ -61,9 +119,14 @@ def collect_host_metadata():
         "python_version": platform.python_version(),
         "cpu_count": os.cpu_count(),
         "cpu_model": platform.processor() or None,
+        "cpu_load_normalized": _cpu_load(),
         "memory_bytes": _memory_bytes(),
+        "memory_available_bytes": _memory_available_bytes(),
+        "disk": disk,
+        "gpu": gpu_metadata if gpu_metadata is not None else _gpu_metadata(),
         "nvidia_smi_path": shutil.which("nvidia-smi"),
         "available_tools": {name: shutil.which(name) is not None for name in tool_names},
+        "capabilities_version": 1,
     }
 
 
@@ -77,7 +140,11 @@ class Worker:
         self.roots = [Path(path).expanduser().resolve() for path in _split_roots(root_value)]
         self.session = session or requests.Session()
         self.session.headers.update({"Authorization": f"Bearer {self.token}"})
-        self.metadata = collect_host_metadata()
+        self.metadata = collect_host_metadata(self.roots[0] if self.roots else None)
+        self.metadata["workspace_roots"] = [str(p) for p in self.roots]
+        self._workspace_validation = {}
+        self._gpu_metadata_cache = self.metadata.get("gpu")
+        self._gpu_metadata_checked_at = time.monotonic()
 
     def validate_config(self):
         if not self.server_url or not self.token or not self.roots:
@@ -108,11 +175,44 @@ class Worker:
         return response.json()
 
     def heartbeat(self):
+        current = time.monotonic()
+        if current - self._gpu_metadata_checked_at >= 300:
+            self.metadata = collect_host_metadata(self.roots[0] if self.roots else None)
+            self._gpu_metadata_cache = self.metadata.get("gpu")
+            self._gpu_metadata_checked_at = current
+        else:
+            self.metadata = collect_host_metadata(
+                self.roots[0] if self.roots else None,
+                gpu_metadata=self._gpu_metadata_cache,
+            )
+        self.metadata["workspace_roots"] = [str(p) for p in self.roots]
+        self.metadata["workspace_validation"] = self._workspace_validation
         response = self.session.post(
-            f"{self.server_url}/api/v1/workers/{self.worker_id}/heartbeat", timeout=10
+            f"{self.server_url}/api/v1/workers/{self.worker_id}/heartbeat",
+            json={"metadata": self.metadata}, timeout=10
         )
         response.raise_for_status()
-        return response.json()
+        body = response.json()
+        checks = body.get("workspace_checks", [])
+        updated = {}
+        for check in checks:
+            project_id = check.get("project_id")
+            path = check.get("workspace", "")
+            try:
+                candidate = self.allowed_workspace(path)
+                exists = candidate.is_dir()
+                accessible = exists and os.access(candidate, os.R_OK | os.W_OK)
+                updated[project_id] = {
+                    "workspace": str(candidate), "exists": exists,
+                    "accessible": accessible, "checked_at": time.time()
+                }
+            except (OSError, ValueError) as exc:
+                updated[project_id] = {
+                    "workspace": path, "exists": False, "accessible": False,
+                    "error": str(exc), "checked_at": time.time()
+                }
+        self._workspace_validation = updated
+        return body
 
     def poll_once(self):
         response = self.session.get(

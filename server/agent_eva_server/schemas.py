@@ -9,17 +9,27 @@ class WorkerRegister(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
+class WorkerHeartbeat(BaseModel):
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
 class ProjectCreate(BaseModel):
     project_id: str = Field(min_length=1, max_length=100)
     name: str = Field(min_length=1, max_length=200)
     worker_id: str = Field(min_length=1, max_length=100)
     workspace: str = Field(min_length=1, max_length=1000)
+    worker_workspaces: dict[str, str] = Field(default_factory=dict)
 
 
 class TaskCreate(BaseModel):
     project_id: str = Field(min_length=1, max_length=100)
     task_type: str = "ping"
     max_attempts: int = Field(default=2, ge=1, le=5)
+    assignment_mode: str = Field(default="manual", pattern="^(manual|automatic)$")
+    worker_id: str | None = Field(default=None, min_length=1, max_length=100)
+    min_memory_bytes: int = Field(default=0, ge=0)
+    required_tools: list[str] = Field(default_factory=list, max_length=30)
+    requires_nvidia: bool = False
 
 
 class TaskResult(BaseModel):
@@ -27,3 +37,13 @@ class TaskResult(BaseModel):
     worker_id: str = Field(min_length=1, max_length=100)
     status: str
     result: dict[str, Any] = Field(default_factory=dict)
+
+
+class ProjectUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    worker_id: str | None = Field(default=None, min_length=1, max_length=100)
+    workspace: str | None = Field(default=None, min_length=1, max_length=1000)
+
+
+class WorkspaceMapping(BaseModel):
+    workspace: str = Field(min_length=1, max_length=1000)
