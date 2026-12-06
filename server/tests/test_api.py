@@ -40,7 +40,7 @@ def test_health_and_landing_page(monkeypatch, tmp_path):
     c, _, _ = setup_client(monkeypatch, tmp_path)
     assert c.get("/health").json()["status"] == "ok"
     assert "Agent_Eva" in c.get("/").text
-    assert "not the full dashboard" in c.get("/").text
+    assert "Agent_Eva Control Center" in c.get("/").text
 
 
 def test_private_read_endpoints_require_auth(monkeypatch, tmp_path):
@@ -137,6 +137,9 @@ def test_migrates_earlier_m0_sqlite_schema(monkeypatch, tmp_path):
           task_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, task_type TEXT NOT NULL,
           status TEXT NOT NULL, created_at TEXT NOT NULL, completed_at TEXT, result_json TEXT
         );
+        INSERT INTO workers(worker_id,name,status,last_seen) VALUES('legacy-worker','Legacy Worker','online','2026-01-01T00:00:00+00:00');
+        INSERT INTO projects(project_id,name,worker_id,workspace,created_at) VALUES('legacy-project','Legacy Project','legacy-worker','/tmp/legacy','2026-01-01T00:00:00+00:00');
+        INSERT INTO tasks(task_id,project_id,task_type,status,created_at) VALUES('legacy-task','legacy-project','ping','completed','2026-01-01T00:00:00+00:00');
         """
     )
     conn.close()
@@ -145,5 +148,247 @@ def test_migrates_earlier_m0_sqlite_schema(monkeypatch, tmp_path):
     with database.connect() as db:
         worker_columns = {row["name"] for row in db.execute("PRAGMA table_info(workers)")}
         task_columns = {row["name"] for row in db.execute("PRAGMA table_info(tasks)")}
+        worker_count = db.execute("SELECT COUNT(*) FROM workers WHERE worker_id='legacy-worker'").fetchone()[0]
+        project_count = db.execute("SELECT COUNT(*) FROM projects WHERE project_id='legacy-project'").fetchone()[0]
+        legacy_workspace_map = db.execute("SELECT worker_workspaces_json FROM projects WHERE project_id='legacy-project'").fetchone()[0]
+        legacy_project_status = db.execute("SELECT status FROM projects WHERE project_id='legacy-project'").fetchone()[0]
+        task_count = db.execute("SELECT COUNT(*) FROM tasks WHERE task_id='legacy-task'").fetchone()[0]
+        event_table = db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='task_events'").fetchone()
     assert "metadata_json" in worker_columns
-    assert {"started_at", "claimed_by", "lease_expires_at"}.issubset(task_columns)
+    assert {"started_at", "claimed_by", "lease_expires_at", "attempt_count", "max_attempts", "assigned_worker_id", "assignment_mode", "requirements_json"}.issubset(task_columns)
+    assert (worker_count, project_count, task_count) == (1, 1, 1)
+    assert json.loads(legacy_workspace_map) == {"legacy-worker": "/tmp/legacy"}
+    assert legacy_project_status == "active"
+    assert event_table is not None
+
+
+def test_dashboard_overview_requires_auth_and_returns_live_summary(monkeypatch, tmp_path):
+    c, _, _ = setup_client(monkeypatch, tmp_path)
+    assert c.get("/api/v1/overview").status_code == 401
+    register(c, metadata={"system": "Windows", "cpu_count": 20})
+    create_project(c)
+    response = c.get("/api/v1/overview", headers=hdr())
+    assert response.status_code == 200
+    body = response.json()
+    assert body["counts"]["workers_total"] == 1
+    assert body["counts"]["workers_online"] == 1
+    assert body["counts"]["projects_total"] == 1
+    assert body["workers"][0]["metadata"]["system"] == "Windows"
+    assert body["projects"][0]["project_id"] == "demo"
+
+
+def test_task_retry_and_cancel_endpoints(monkeypatch, tmp_path):
+    c, _, _ = setup_client(monkeypatch, tmp_path)
+    register(c)
+    create_project(c)
+
+    failed_id = c.post("/api/v1/tasks", headers=hdr(), json={"project_id": "demo", "task_type": "ping"}).json()["task_id"]
+    c.get(f"/api/v1/workers/hp-local/tasks/next", headers=hdr())
+    failed = c.post("/api/v1/tasks/result", headers=hdr(), json={
+        "task_id": failed_id, "worker_id": "hp-local", "status": "failed", "result": {"error": "simulated"}
+    })
+    assert failed.status_code == 200
+
+    retried = c.post(f"/api/v1/tasks/{failed_id}/retry", headers=hdr())
+    assert retried.status_code == 200
+    assert retried.json()["parent_task_id"] == failed_id
+    retried_task = next(t for t in c.get("/api/v1/tasks", headers=hdr()).json() if t["task_id"] == retried.json()["task_id"])
+    assert retried_task["status"] == "queued"
+
+    cancelled = c.post(f"/api/v1/tasks/{retried.json()['task_id']}/cancel", headers=hdr())
+    assert cancelled.status_code == 200
+    assert cancelled.json()["status"] == "cancelled"
+    assert c.post(f"/api/v1/tasks/{retried.json()['task_id']}/cancel", headers=hdr()).status_code == 409
+
+
+def test_task_lease_retry_limit_fails_task(monkeypatch, tmp_path):
+    c, _, database = setup_client(monkeypatch, tmp_path)
+    register(c)
+    create_project(c)
+    task_id = c.post("/api/v1/tasks", headers=hdr(), json={
+        "project_id": "demo", "task_type": "ping", "max_attempts": 1
+    }).json()["task_id"]
+    claimed = c.get("/api/v1/workers/hp-local/tasks/next", headers=hdr()).json()["task"]
+    assert claimed["attempt_count"] == 1
+    expired = (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat()
+    with database.connect() as db:
+        db.execute("UPDATE tasks SET lease_expires_at=? WHERE task_id=?", (expired, task_id))
+    response = c.get("/api/v1/workers/hp-local/tasks/next", headers=hdr())
+    assert response.json()["task"] is None
+    task = next(t for t in c.get("/api/v1/tasks", headers=hdr()).json() if t["task_id"] == task_id)
+    assert task["status"] == "failed"
+    assert "retry limit" in task["result"]["error"]
+
+
+def test_task_event_timeline(monkeypatch, tmp_path):
+    c, _, _ = setup_client(monkeypatch, tmp_path)
+    register(c)
+    create_project(c)
+    task_id = c.post("/api/v1/tasks", headers=hdr(), json={"project_id": "demo", "task_type": "ping"}).json()["task_id"]
+    c.get("/api/v1/workers/hp-local/tasks/next", headers=hdr())
+    events = c.get(f"/api/v1/tasks/{task_id}/events", headers=hdr())
+    assert events.status_code == 200
+    assert [event["event_type"] for event in events.json()] == ["queued", "claimed"]
+
+
+
+def test_heartbeat_refreshes_worker_capabilities(monkeypatch, tmp_path):
+    c, _, _ = setup_client(monkeypatch, tmp_path)
+    register(c, metadata={"system": "Linux", "memory_available_bytes": 1024})
+    response = c.post(
+        "/api/v1/workers/hp-local/heartbeat", headers=hdr(),
+        json={"metadata": {"system": "Linux", "memory_available_bytes": 4096,
+                           "available_tools": {"cmake": True}}},
+    )
+    assert response.status_code == 200
+    worker = c.get("/api/v1/workers", headers=hdr()).json()[0]
+    assert worker["metadata"]["memory_available_bytes"] == 4096
+    assert worker["metadata"]["available_tools"]["cmake"] is True
+
+
+def test_automatic_task_claim_uses_capabilities_and_worker_workspace(monkeypatch, tmp_path):
+    c, _, _ = setup_client(monkeypatch, tmp_path)
+    register(c, "hp-local", "HP", {"system": "Linux", "memory_available_bytes": 2_000_000_000,
+                                    "available_tools": {"cmake": True}, "nvidia_smi_path": None})
+    register(c, "alienware", "Alienware", {"system": "Windows", "memory_available_bytes": 8_000_000_000,
+                                           "available_tools": {"cmake": True}, "nvidia_smi_path": "nvidia-smi"})
+    project = c.post("/api/v1/projects", headers=hdr(), json={
+        "project_id": "multi", "name": "Multi worker project", "worker_id": "hp-local",
+        "workspace": "/home/dev/projects/multi",
+        "worker_workspaces": {"alienware": "C:/AgentEva/multi"},
+    })
+    assert project.status_code == 200
+    task = c.post("/api/v1/tasks", headers=hdr(), json={
+        "project_id": "multi", "task_type": "ping", "assignment_mode": "automatic",
+        "min_memory_bytes": 4_000_000_000, "required_tools": ["cmake"], "requires_nvidia": True,
+    }).json()
+    assert task["status"] == "queued"
+    # HP is online but does not meet RAM/GPU requirements.
+    assert c.get("/api/v1/workers/hp-local/tasks/next", headers=hdr()).json()["task"] is None
+    claimed = c.get("/api/v1/workers/alienware/tasks/next", headers=hdr()).json()["task"]
+    assert claimed["task_id"] == task["task_id"]
+    assert claimed["workspace"] == "C:/AgentEva/multi"
+    assert claimed["assigned_worker_id"] == "alienware"
+
+
+def test_manual_task_is_only_claimable_by_selected_project_worker(monkeypatch, tmp_path):
+    c, _, _ = setup_client(monkeypatch, tmp_path)
+    register(c, "hp-local", "HP", {"system": "Linux", "memory_bytes": 8_000_000_000})
+    register(c, "alienware", "Alienware", {"system": "Windows", "memory_bytes": 8_000_000_000})
+    c.post("/api/v1/projects", headers=hdr(), json={
+        "project_id": "multi", "name": "Multi", "worker_id": "hp-local",
+        "workspace": "/tmp/hp", "worker_workspaces": {"alienware": "C:/work"},
+    })
+    task = c.post("/api/v1/tasks", headers=hdr(), json={
+        "project_id": "multi", "task_type": "ping", "assignment_mode": "manual",
+    }).json()
+    assert c.get("/api/v1/workers/alienware/tasks/next", headers=hdr()).json()["task"] is None
+    claimed = c.get("/api/v1/workers/hp-local/tasks/next", headers=hdr()).json()["task"]
+    assert claimed["task_id"] == task["task_id"]
+    assert claimed["workspace"] == "/tmp/hp"
+
+
+def test_automatic_task_remains_queued_when_no_worker_meets_requirements(monkeypatch, tmp_path):
+    c, _, _ = setup_client(monkeypatch, tmp_path)
+    register(c, metadata={"system": "Linux", "memory_available_bytes": 1024,
+                          "available_tools": {"cmake": False}})
+    create_project(c)
+    task = c.post("/api/v1/tasks", headers=hdr(), json={
+        "project_id": "demo", "assignment_mode": "automatic",
+        "min_memory_bytes": 100_000, "required_tools": ["cmake"],
+    }).json()
+    assert c.get("/api/v1/workers/hp-local/tasks/next", headers=hdr()).json()["task"] is None
+    row = next(t for t in c.get("/api/v1/tasks", headers=hdr()).json() if t["task_id"] == task["task_id"])
+    assert row["status"] == "queued"
+    assert row["assigned_worker_id"] is None
+
+
+def test_project_worker_workspace_mapping_is_migrated_and_returned(monkeypatch, tmp_path):
+    c, _, _ = setup_client(monkeypatch, tmp_path)
+    register(c, "hp-local", "HP")
+    register(c, "alienware", "Alienware")
+    response = c.post("/api/v1/projects", headers=hdr(), json={
+        "project_id": "mapped", "name": "Mapped", "worker_id": "hp-local",
+        "workspace": "/tmp/hp", "worker_workspaces": {"alienware": "C:/mapped"},
+    })
+    assert response.status_code == 200
+    project = c.get("/api/v1/projects", headers=hdr()).json()[0]
+    assert project["worker_workspaces"]["hp-local"] == "/tmp/hp"
+    assert project["worker_workspaces"]["alienware"] == "C:/mapped"
+
+
+def test_project_update_archive_restore_and_safe_delete(monkeypatch, tmp_path):
+    c, _, _ = setup_client(monkeypatch, tmp_path)
+    register(c, "hp-local", "HP")
+    register(c, "alienware", "Alienware")
+    assert create_project(c).status_code == 200
+    updated = c.patch("/api/v1/projects/demo", headers=hdr(), json={
+        "name": "Updated Demo", "worker_id": "alienware", "workspace": "C:/AgentEva/demo"
+    })
+    assert updated.status_code == 200
+    project = c.get("/api/v1/projects/demo", headers=hdr()).json()
+    assert project["name"] == "Updated Demo"
+    assert project["worker_id"] == "alienware"
+    assert project["worker_workspaces"]["hp-local"] == "/tmp/agent-eva/demo"
+    assert project["worker_workspaces"]["alienware"] == "C:/AgentEva/demo"
+
+    task = c.post("/api/v1/tasks", headers=hdr(), json={"project_id": "demo", "task_type": "ping"})
+    assert task.status_code == 200
+    assert c.delete("/api/v1/projects/demo", headers=hdr()).status_code == 409
+    assert c.post("/api/v1/projects/demo/archive", headers=hdr()).status_code == 200
+    assert c.get("/api/v1/projects/demo", headers=hdr()).json()["status"] == "archived"
+    assert c.post("/api/v1/projects/demo/restore", headers=hdr()).status_code == 200
+    assert c.get("/api/v1/projects/demo", headers=hdr()).json()["status"] == "active"
+
+
+def test_project_workspace_mapping_management_and_validation_request(monkeypatch, tmp_path):
+    c, _, _ = setup_client(monkeypatch, tmp_path)
+    register(c, "hp-local", "HP")
+    register(c, "alienware", "Alienware")
+    create_project(c)
+    mapped = c.put("/api/v1/projects/demo/workspaces/alienware", headers=hdr(),
+                   json={"workspace": "C:/AgentEva/demo"})
+    assert mapped.status_code == 200
+    project = c.get("/api/v1/projects/demo", headers=hdr()).json()
+    assert project["worker_workspaces"]["alienware"] == "C:/AgentEva/demo"
+    assert project["workspace_validation"]["alienware"]["status"] == "not_checked"
+    assert c.delete("/api/v1/projects/demo/workspaces/hp-local", headers=hdr()).status_code == 409
+    assert c.delete("/api/v1/projects/demo/workspaces/alienware", headers=hdr()).status_code == 200
+    assert c.post("/api/v1/projects/demo/workspaces/validate", headers=hdr()).json()["status"] == "pending"
+
+
+def test_archived_project_rejects_new_tasks_and_workspace_changes(monkeypatch, tmp_path):
+    c, _, _ = setup_client(monkeypatch, tmp_path)
+    register(c)
+    create_project(c)
+    c.post("/api/v1/projects/demo/archive", headers=hdr())
+    assert c.post("/api/v1/tasks", headers=hdr(),
+                  json={"project_id": "demo", "task_type": "ping"}).status_code == 409
+    assert c.put("/api/v1/projects/demo/workspaces/hp-local", headers=hdr(),
+                 json={"workspace": "/tmp/new"}).status_code == 409
+
+
+def test_project_delete_allowed_only_without_task_history(monkeypatch, tmp_path):
+    c, _, _ = setup_client(monkeypatch, tmp_path)
+    register(c)
+    create_project(c)
+    assert c.delete("/api/v1/projects/demo", headers=hdr()).status_code == 200
+    assert c.get("/api/v1/projects/demo", headers=hdr()).status_code == 404
+
+
+def test_worker_heartbeat_receives_workspace_validation_requests(monkeypatch, tmp_path):
+    c, _, _ = setup_client(monkeypatch, tmp_path)
+    register(c, "hp-local", "HP")
+    create_project(c)
+    first = c.post("/api/v1/workers/hp-local/heartbeat", headers=hdr(),
+                   json={"metadata": {"system": "Linux", "workspace_validation": {}}})
+    assert first.status_code == 200
+    assert first.json()["workspace_checks"] == [
+        {"project_id": "demo", "workspace": "/tmp/agent-eva/demo"}
+    ]
+    c.post("/api/v1/workers/hp-local/heartbeat", headers=hdr(), json={"metadata": {
+        "system": "Linux",
+        "workspace_validation": {"demo": {"exists": True, "accessible": True, "workspace": "/tmp/agent-eva/demo"}}
+    }})
+    project = c.get("/api/v1/projects/demo", headers=hdr()).json()
+    assert project["workspace_validation"]["hp-local"]["exists"] is True

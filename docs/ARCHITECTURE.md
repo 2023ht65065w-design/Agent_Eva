@@ -1,30 +1,90 @@
-# Agent_Eva M0 architecture notes
+# Agent_Eva architecture baseline — M1.3
 
-## Roles
+## Node roles
 
-- **HP / Ubuntu:** FastAPI control plane, SQLite metadata and task queue, browser status page, plus a separately running local Python worker.
-- **Alienware / Ubuntu or Windows 11:** portable Python worker with an OS-specific local workspace. The worker initiates authenticated requests to HP.
-- **iPad:** browser client for the M0 landing page and API connectivity. The full interactive dashboard is planned for M1.
+- **HP Ubuntu:** FastAPI control plane, SQLite database, browser dashboard and a separately running local worker.
+- **Alienware:** independently running worker on Windows 11 or Ubuntu; it initiates authenticated requests to the HP control plane.
+- **iPad:** browser dashboard client over the trusted private LAN.
+- **Future nodes:** may register as workers without changing the control-plane/worker communication model.
 
-## Boundaries
+## Server components
 
-- The server and worker are separate processes, including on HP.
-- Worker IDs are explicit and unique per machine/OS instance.
-- Projects are assigned to a worker and constrained to that worker's configured workspace roots.
-- M0 supports only the harmless built-in `ping` task. No arbitrary shell, source writes, builds or tests are available.
+- FastAPI REST API for health, worker registration/heartbeat, projects, tasks, task events and dashboard overview.
+- SQLite persistence using WAL, foreign keys, busy timeout and additive schema migrations.
+- Atomic task claiming with expiring leases.
+- Bounded lease retry policy: per-task `attempt_count` and `max_attempts` (1–5, default 2).
+- Task event history persisted in `task_events`.
+- Dashboard served by the same backend API.
 
-## Communication and persistence
+## Worker components
 
-- Authenticated REST API with worker-initiated polling/heartbeat.
-- SQLite stores workers, projects and task lifecycle state.
-- Task claims are atomic and use expiring leases; stale claims can return to `queued` after the lease expires.
-- Worker registration carries basic OS, CPU, memory and detected development-tool metadata. Scheduling does not yet use those capabilities.
-- The shared bearer token is a prototype mechanism for a trusted private LAN only. Production-grade per-worker credentials and TLS remain future hardening work.
+- Cross-platform Python worker.
+- Worker-initiated authenticated registration, heartbeat and task polling.
+- Host metadata collection (OS, CPU count/model, memory, Python, selected development tools and NVIDIA utility availability).
+- Workspace-root path validation before executing the built-in ping task.
 
-## Configuration
+## Task lifecycle
 
-All environment variables use the `AGENT_EVA_` prefix. The server database defaults to `server/agent_eva.db` and can be relocated with `AGENT_EVA_DB_PATH`. The server bind address and port are `AGENT_EVA_HOST` and `AGENT_EVA_PORT`.
+`queued -> running -> completed | failed`
 
-## Future milestones
+A worker lease expiry returns a task to `queued` while attempts remain; when the maximum attempt count is reached, the scheduler marks it failed. A dashboard retry creates a new queued task with `parent_task_id`. A queued task may be cancelled. Running cancellation is deliberately unavailable until the worker protocol supports cooperative cancellation.
 
-M1 adds a functional dashboard and stronger task lifecycle/observability. Later milestones add capability-aware scheduling, sandboxed tool execution, code editing, build/test/debug agents, AI model routing and engineering memory.
+## Security and safety boundary
+
+- Shared bearer token is an initial trusted-LAN prototype credential.
+- Workers initiate outbound requests; the server does not remote-shell into workers.
+- Workspace validation is a guardrail, not a sandbox.
+- Only the built-in `ping` task is supported. No arbitrary shell commands, source writes, builds, tests or deployments.
+- Do not expose the server to the public internet or configure router port forwarding.
+
+## Runtime operations
+
+The repository-root `agent_eva.sh` is the Ubuntu command center for setup, token initialization, server start, HP worker start, tests and health checks. The Windows worker launcher prompts for the HP LAN IP and shared token at startup.
+
+
+## M1.2 worker capability and scheduling extensions
+
+- Workers report versioned capabilities and lightweight resource snapshots during registration and heartbeat: CPU count/model/load, total and available RAM, workspace-volume disk capacity, GPU detection/details, OS and available development tools.
+- Project workspaces may be registered per worker using `worker_workspaces`; the original primary `worker_id` and `workspace` fields remain supported for backward compatibility.
+- Tasks support manual assignment to a project worker or automatic pull-based assignment to an online, eligible worker with a registered workspace for that project.
+- Automatic assignment evaluates minimum available RAM, required tools and NVIDIA availability. Workers that do not satisfy the requirements leave the task queued.
+- Worker-initiated polling and authenticated communication remain unchanged. No server-initiated remote execution is introduced.
+- M1.2 continues to execute only the built-in `ping` task.
+
+## Strict AI-agent execution policy (architecture constraint)
+
+This is a mandatory constraint for every future AI-agent runtime, orchestration service and agent handoff implementation:
+
+- `MAX_ACTIVE_AI_AGENTS = 1` globally across the entire Agent_Eva platform.
+- AI agents (including Manager, Developer and Tester roles) execute sequentially; parallel agent execution is prohibited.
+- At any moment, at most one AI agent may perform inference, tool use or task execution.
+- Inactive agents must be suspended/idle and must not run background loops, inference, polling or other resource-consuming work.
+- Agent handoff must release the global execution permit before another agent acquires it.
+- The global permit must be coordinated centrally and persisted/leased safely so multiple worker machines cannot independently activate agents.
+- Agent state and handoff context must be persisted so a suspended agent can resume without remaining active in memory.
+- This policy governs AI-agent concurrency, not the number of registered worker machines. Multiple worker processes may remain connected for heartbeat and capability reporting; this does not authorize parallel AI-agent execution.
+
+M1.2 does not introduce AI agent roles or inference. The strict policy is recorded now so later milestones cannot implement parallel Manager/Developer/Tester agents by accident.
+
+
+## M1.3 project and workspace lifecycle
+
+- Projects have `active` or `archived` status, update timestamps and archive timestamps.
+- Project name, primary worker and primary workspace are editable. Project IDs remain stable.
+- Worker-specific workspace mappings are managed independently while retaining the primary mapping invariant.
+- Worker heartbeat responses carry the mapped project paths that worker should validate. The worker confirms root containment, directory existence and read/write access; the result is returned in its next heartbeat metadata.
+- Validation results are observations, not guarantees. The worker rechecks the workspace boundary immediately before a task.
+- Hard deletion is blocked when task history exists. Archiving preserves all related task and event records.
+- Schema changes are additive and preserve existing project/task records.
+
+
+## M2 independent VS Code extension
+
+- The VS Code extension is an independent client of the existing FastAPI control plane; it does not host or replace server/worker responsibilities.
+- It authenticates using the existing shared bearer token, stored in VS Code Secret Storage, and reads the existing project, worker and task APIs.
+- It identifies the current project by matching the opened workspace path against `worker_workspaces`; a manual project selection is available when path matching is unavailable.
+- Workspace file browsing is local to VS Code. File contents are not uploaded to the server.
+- The only task submission exposed in M2 is the existing explicitly confirmed built-in `ping` task.
+- No source writes, arbitrary commands, build/test execution, deployment or model inference are enabled.
+- The extension is a presentation/control client; workers still initiate all worker communications and the HP server remains the control plane.
+- The strict global single-active-AI-agent policy remains mandatory for future agent runtime implementation; M2 does not introduce AI agents or inference.

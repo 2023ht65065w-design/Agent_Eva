@@ -1,245 +1,195 @@
-# Agent_Eva M0 — Distributed Foundation
+# Agent_Eva — M1.3 Project & Workspace Management + M2 VS Code Extension
 
-**Status:** M0 starter package for the approved Agent_Eva architecture baseline v1.0  
-**Control plane:** HP laptop running Ubuntu  
-**Workers:** HP Ubuntu local worker + Alienware worker (Ubuntu or Windows 11)  
-**Dashboard client:** iPad or any browser on the trusted private LAN
+**Architecture:** local-first distributed engineering platform  
+**Control plane:** HP Ubuntu laptop  
+**Workers:** HP Ubuntu local worker and Alienware Windows/Ubuntu worker  
+**Dashboard:** browser on HP, Alienware or iPad over the trusted private LAN
 
-M0 establishes the distributed foundation: a FastAPI control plane, a responsive status/landing page, SQLite persistence, authenticated worker registration and heartbeats, project registration, a task queue, worker reconnect handling, expiring task leases, and a harmless `ping` task.
+M1.3 adds project lifecycle management, worker-specific workspace mapping management, worker-confirmed workspace validation, and safe project archival/deletion. M2 adds an independent VS Code extension that connects to the existing control plane, detects the opened project workspace, and displays project/worker/task status. It preserves M1.2 capability-aware worker scheduling and the frozen architecture. It preserves M1.1 reliability features and the frozen HP-control-plane / worker-initiated architecture.
 
-> **M0 safety boundary:** workers can execute only the built-in `ping` task. There is no arbitrary shell execution, source editing, build execution, test execution, or unrestricted command runner in this milestone. The workspace path check is a guardrail, not a security sandbox.
+> **Safety boundary remains unchanged:** workers execute only the built-in `ping` task. No arbitrary shell execution, source editing, build/test execution or deployment is enabled in this release. Workspace path validation is a guardrail, not a security sandbox.
 
-## 1. Network layout
+## 1. HP Ubuntu — first-time setup
 
-Connect HP, Alienware and iPad to the same trusted private Wi-Fi/LAN. On HP Ubuntu, find its LAN address:
+Extract the package, open a terminal in the `Agent_Eva` folder, then run:
+
+```bash
+chmod +x agent_eva.sh run_tests.sh check_health.sh start_server.sh start_hp_worker.sh
+./agent_eva.sh setup
+./agent_eva.sh init
+```
+
+`setup` creates the Python virtual environments and installs server/worker dependencies. `init` creates the shared token once at `~/.config/agent_eva/shared_token`; it will not overwrite an existing token. The token is a credential. Do not commit it or share screenshots containing it.
+
+The server database is stored at `~/.local/share/agent_eva/agent_eva.db`, outside the source tree. When upgrading in-place, the launcher automatically copies the existing `server/agent_eva.db` to this location if the new database does not exist. If you extract into a separate new folder, copy your old database into the new data location before starting the server.
+
+## 2. Start the HP server and local worker
+
+Open **Terminal 1** in the `Agent_Eva` folder:
+
+```bash
+./agent_eva.sh server
+```
+
+The server listens on `0.0.0.0:8765` by default so trusted LAN devices can reach it. Keep the terminal open.
+
+Open **Terminal 2** in the same folder:
+
+```bash
+./agent_eva.sh hp-worker
+```
+
+This starts the HP worker as a separate process. Its default workspace is `~/Agent_Eva_Projects` and its server URL is `http://127.0.0.1:8765`.
+
+Optional: set `AGENT_EVA_HOST`, `AGENT_EVA_PORT`, `AGENT_EVA_DB_PATH`, `AGENT_EVA_WORKSPACE_ROOTS` or worker identity variables before launching if you need custom values.
+
+## 3. Open the dashboard on iPad or another device
+
+Find the HP LAN address:
 
 ```bash
 hostname -I
 ```
 
-Use the actual HP address for Alienware and iPad. Do not expose port `8765` to the public internet and do not configure router port forwarding.
+Open Safari and visit `http://HP_LAN_IP:8765/`. Replace `HP_LAN_IP` with the actual private address. Keep all devices on the trusted home/office LAN. Do not configure public port forwarding.
 
-## 2. HP Ubuntu — one-time setup
-
-Install Python and OpenSSL if needed:
+To connect the dashboard, enter the shared token. On HP, display it as a QR code:
 
 ```bash
-sudo apt update
-sudo apt install -y python3 python3-venv python3-pip openssl
+sudo apt install -y qrencode
+qrencode -t ANSIUTF8 < "$HOME/.config/agent_eva/shared_token"
 ```
 
-Extract the package and enter its server folder:
+Scan with the iPad camera or a QR scanner that displays plain text, copy the token, and paste it into the dashboard. Treat the QR code exactly like a password. The dashboard keeps the token only in the current browser tab session.
+
+Check server health from HP:
 
 ```bash
-cd Agent_Eva_M0/server
-chmod +x setup.sh run.sh
-./setup.sh
+./agent_eva.sh health
 ```
 
-Create a private configuration directory and generate a strong shared token. This token is a credential: do not commit it, paste it into screenshots, or send it in chat.
+## 4. Start Alienware Windows worker
 
-```bash
-mkdir -p "$HOME/.config/agent_eva"
-chmod 700 "$HOME/.config/agent_eva"
-openssl rand -hex 32 > "$HOME/.config/agent_eva/shared_token"
-chmod 600 "$HOME/.config/agent_eva/shared_token"
-```
-
-### Start the server (Terminal 1 on HP)
-
-```bash
-cd Agent_Eva_M0/server
-export AGENT_EVA_SHARED_TOKEN="$(cat "$HOME/.config/agent_eva/shared_token")"
-export AGENT_EVA_HOST='0.0.0.0'
-export AGENT_EVA_PORT='8765'
-./run.sh
-```
-
-Keep this terminal open. Check locally from another HP terminal:
-
-```bash
-curl http://127.0.0.1:8765/health
-```
-
-The server binds to the LAN because the iPad and Alienware need to reach it. Restrict inbound port `8765` to trusted device IPs using your firewall/router rules. If UFW is already active, for example:
-
-```bash
-sudo ufw status
-sudo ufw allow from ALIENWARE_LAN_IP to any port 8765 proto tcp
-sudo ufw allow from IPAD_LAN_IP to any port 8765 proto tcp
-```
-
-Replace the example placeholders with the actual private IP addresses. Do not enable UFW remotely without checking existing SSH/network rules first. Do not create a broad public firewall rule.
-
-## 3. HP Ubuntu — install and start the local worker
-
-Create a dedicated workspace and install the worker:
-
-```bash
-mkdir -p "$HOME/AgentEvaWorkspaces/demo"
-cd Agent_Eva_M0/worker
-chmod +x setup.sh run.sh
-./setup.sh
-```
-
-### Start the HP worker (Terminal 2 on HP)
-
-```bash
-cd Agent_Eva_M0/worker
-export AGENT_EVA_SERVER_URL='http://127.0.0.1:8765'
-export AGENT_EVA_SHARED_TOKEN="$(cat "$HOME/.config/agent_eva/shared_token")"
-export AGENT_EVA_WORKER_ID='hp-local'
-export AGENT_EVA_WORKER_NAME='HP Ubuntu Local Worker'
-export AGENT_EVA_WORKSPACE_ROOTS="$HOME/AgentEvaWorkspaces"
-./run.sh
-```
-
-The HP server and HP worker are separate processes. Stopping or restarting the worker should not stop the server.
-
-## 4. Register an HP demo project and verify a task
-
-Run these commands in another HP terminal, using the same token file:
-
-```bash
-export AGENT_EVA_SHARED_TOKEN="$(cat "$HOME/.config/agent_eva/shared_token")"
-curl -X POST http://127.0.0.1:8765/api/v1/projects \
-  -H "Authorization: Bearer $AGENT_EVA_SHARED_TOKEN" \
-  -H 'Content-Type: application/json' \
-  -d "{\"project_id\":\"hp-demo\",\"name\":\"HP Demo\",\"worker_id\":\"hp-local\",\"workspace\":\"$HOME/AgentEvaWorkspaces/demo\"}"
-```
-
-Queue a harmless ping task:
-
-```bash
-curl -X POST http://127.0.0.1:8765/api/v1/tasks \
-  -H "Authorization: Bearer $AGENT_EVA_SHARED_TOKEN" \
-  -H 'Content-Type: application/json' \
-  -d '{"project_id":"hp-demo","task_type":"ping"}'
-```
-
-Check the task result:
-
-```bash
-curl http://127.0.0.1:8765/api/v1/tasks \
-  -H "Authorization: Bearer $AGENT_EVA_SHARED_TOKEN"
-```
-
-Expected result: the task reaches `completed`, and its result contains `"message":"pong"` and `"workspace_validated":true`.
-
-## 5. Alienware worker — Ubuntu boot
-
-Install Python tooling on Alienware Ubuntu:
-
-```bash
-sudo apt update
-sudo apt install -y python3 python3-venv python3-pip
-mkdir -p "$HOME/AgentEvaWorkspaces/demo"
-```
-
-Extract the same package on Alienware, then install:
-
-```bash
-cd Agent_Eva_M0/worker
-chmod +x setup.sh run.sh
-./setup.sh
-```
-
-Transfer the shared token to Alienware using a trusted method (for example, a temporary encrypted transfer or password manager). Do not put it in source control or screenshots. Store it in a private file on Alienware with permissions `600`, then start the worker:
-
-```bash
-mkdir -p "$HOME/.config/agent_eva"
-chmod 700 "$HOME/.config/agent_eva"
-# Place the HP-generated token in ~/.config/agent_eva/shared_token securely.
-chmod 600 "$HOME/.config/agent_eva/shared_token"
-
-cd Agent_Eva_M0/worker
-export AGENT_EVA_SERVER_URL='http://HP_LAN_IP:8765'
-export AGENT_EVA_SHARED_TOKEN="$(cat "$HOME/.config/agent_eva/shared_token")"
-export AGENT_EVA_WORKER_ID='alienware-ubuntu'
-export AGENT_EVA_WORKER_NAME='Alienware Ubuntu Worker'
-export AGENT_EVA_WORKSPACE_ROOTS="$HOME/AgentEvaWorkspaces"
-./run.sh
-```
-
-Replace `HP_LAN_IP` with the actual HP private LAN address. The worker initiates the connection to HP; HP does not SSH into Alienware.
-
-## 6. Alienware worker — Windows 11 boot
-
-Install Python 3.10+ and ensure the Python launcher (`py`) is available. Create `C:\AgentEvaWorkspaces\demo`. Extract the package and open PowerShell:
+Extract the same release on Alienware. Install Python 3.10+ and ensure the Python launcher `py` is available. Open PowerShell in the `Agent_Eva` folder:
 
 ```powershell
-cd .\Agent_Eva_M0\worker
 Set-ExecutionPolicy -Scope Process Bypass
-.\setup.ps1
+.\worker\setup.ps1
+.\worker\start_worker.ps1
 ```
 
-Store the same HP-generated token in a protected local file or approved secret manager. Set the worker configuration and run:
+The launcher asks for the HP server LAN IP and the shared token (token input is hidden). It creates `C:\Users\<you>\Agent_Eva_Projects` and starts the Windows worker. It no longer embeds a fixed HP IP address in the script.
 
-```powershell
-$env:AGENT_EVA_SERVER_URL = "http://HP_LAN_IP:8765"
-$env:AGENT_EVA_SHARED_TOKEN = "SAME_TOKEN_AS_HP"
-$env:AGENT_EVA_WORKER_ID = "alienware-windows"
-$env:AGENT_EVA_WORKER_NAME = "Alienware Windows Worker"
-$env:AGENT_EVA_WORKSPACE_ROOTS = "C:\AgentEvaWorkspaces"
-.\run.ps1
-```
+For Alienware Ubuntu, copy the package, place the same token in `~/.config/agent_eva/shared_token` with file permissions `600`, then run `./worker/start_worker.sh` after setting `AGENT_EVA_SERVER_URL` to `http://HP_LAN_IP:8765` and the worker ID/name/workspace roots as required.
 
-Replace `HP_LAN_IP` and `SAME_TOKEN_AS_HP` with your actual values. Avoid saving the token in scripts or a Git repository. Worker IDs should be unique: use `alienware-ubuntu` and `alienware-windows` for the two different OS boots.
+## 5. One-command operations reference
 
-## 7. iPad and browser access
+Run these from the repository root on HP Ubuntu:
 
-Open Safari on the iPad while it is connected to the same trusted Wi-Fi:
+| Command | Purpose |
+|---|---|
+| `./agent_eva.sh setup` | Install/update both Python environments |
+| `./agent_eva.sh init` | Create token if missing and prepare workspace |
+| `./agent_eva.sh server` | Start control plane |
+| `./agent_eva.sh hp-worker` | Start HP local worker |
+| `./agent_eva.sh build` | Build server/worker wheels and compile Python sources |
+| `./agent_eva.sh test` | Run server and worker tests |
+| `./agent_eva.sh health` | Check local server health |
+| `./agent_eva.sh token` | Print token for manual/QR transfer; keep private |
 
-```text
-http://HP_LAN_IP:8765/
-```
+Run server and HP worker in separate terminal windows. Stop either with `Ctrl+C`.
 
-The root page is the M0 status/landing page. It is not yet the full interactive dashboard; the functional dashboard is a later milestone. API documentation is available at:
+## 6. M1.2 capability-aware worker management
 
-```text
-http://HP_LAN_IP:8765/docs
-```
+Workers report a versioned capability snapshot at registration and refresh it during heartbeat:
 
-Private API endpoints require the bearer token. `/health` and the read-only landing page are intentionally unauthenticated for basic connectivity checks. Keep the server LAN-only.
+- OS, release, machine architecture, Python version, CPU model/count and normalized load estimate.
+- Total and available physical memory.
+- Total/free disk space on the first configured workspace volume.
+- NVIDIA detection and GPU model/memory when `nvidia-smi` is available.
+- Availability of common development tools such as Git, CMake, Ninja, GCC/G++, Clang, Python, pytest and Node.
 
-## 8. Useful API endpoints
+Projects retain the original primary worker/workspace fields. To make the same project available on multiple workers, register a mapping from worker IDs to absolute workspace paths in the optional `worker_workspaces` JSON field. Every mapped worker must already be registered. The path must resolve under that worker's configured workspace roots when a task is executed; the worker's configured root itself must exist.
 
-All endpoints below except `/health` and `/` require `Authorization: Bearer <token>`:
+Tasks support two assignment modes:
 
-- `GET /health` — server health.
-- `GET /` — M0 landing/status page.
-- `POST /api/v1/workers/register` — worker registration (normally called by the worker process).
-- `POST /api/v1/workers/{worker_id}/heartbeat` — worker heartbeat.
-- `GET /api/v1/workers` — registered workers and reported host metadata.
-- `POST /api/v1/projects` — register a project and assign it to a worker.
-- `GET /api/v1/projects` — list projects.
-- `POST /api/v1/tasks` — queue a supported task (`ping` only in M0).
-- `GET /api/v1/tasks` — inspect task states and results.
+- **Manual:** assigned to the project's primary worker (or an explicitly supplied worker ID with a registered project workspace).
+- **Automatic:** any online worker that has a workspace mapping for the project and satisfies the requested minimum available RAM, required tools and NVIDIA requirement may claim the task. The worker-pull protocol and SQLite atomic claim ensure that only one worker claims a given task.
+
+An automatic task remains queued if no online worker satisfies its requirements. It is not silently sent to an unsuitable worker.
+
+The dashboard shows CPU, RAM, disk and GPU summaries, and exposes assignment/resource requirement controls. M1.2 still supports only the harmless `ping` task; resource requirements validate worker eligibility, not actual workload performance.
+
+## 7. Strict AI-agent execution policy
+
+This is a mandatory architecture constraint for future AI-agent roles and orchestration:
+
+- Exactly one AI agent may be active globally across Agent_Eva.
+- Manager, Developer, Tester and future roles must run sequentially, never in parallel.
+- Inactive agents remain suspended and must not run inference, background loops or polling.
+- Handoff must checkpoint state and release a centrally coordinated global execution permit before another agent starts.
+- Multiple worker daemons may maintain low-cost heartbeats and report capabilities; that does not authorize concurrent AI-agent execution.
+
+M1.2 does not yet introduce AI agent roles or model inference. See `docs/AGENT_EXECUTION_POLICY.md`.
+
+## 8. M1.3 project and workspace management
+
+- Projects can be created, inspected, renamed, reassigned to a registered primary worker, archived and restored.
+- A project can have a distinct absolute workspace path on each registered worker. Mappings can be added or removed; the primary worker mapping cannot be removed until the primary worker is changed.
+- Workspace validation is worker-confirmed. The server sends each worker its mapped project paths during heartbeat; the worker verifies that each path is inside its configured workspace roots, exists as a directory and is readable/writable. Results return on the next heartbeat.
+- Validation is advisory and time-sensitive. A path can become unavailable after validation; task execution still performs its own workspace-root guard.
+- A project with task history cannot be hard-deleted. Archive it instead, preserving task history. Archived projects cannot receive new tasks or workspace changes until restored.
+- Project database changes use additive migrations; existing M0/M1 projects and tasks are retained.
+
+The dashboard provides project details, archive/restore, worker mapping, path-validation requests and guarded delete actions.
+
+## 9. M1.2 limitations
+
+- Only `ping` tasks are supported.
+- Automatic assignment is pull-based: eligible workers compete to claim queued work; it is not a predictive performance optimizer.
+- CPU load is a lightweight normalized load estimate where the OS exposes it; it is not a cross-platform benchmark.
+- NVIDIA details depend on `nvidia-smi`; GPU utilization telemetry is not yet collected.
+- Running-task cancellation is not offered because the worker protocol has no cooperative cancellation channel.
+- No arbitrary command execution, source-file modification, build/test runner or AI inference.
+- Global AI-agent execution permit enforcement will be implemented with the future AI-agent runtime; the single-active-agent rule is already frozen as mandatory architecture policy.
+- Shared bearer-token authentication remains a trusted-LAN prototype. Do not expose the service publicly.
 
 ## 9. Run automated tests
 
-On Ubuntu, from the package root:
+From the repository root on HP Ubuntu:
 
 ```bash
-cd Agent_Eva_M0/server
-./setup.sh
-. .venv/bin/activate
-python -m pytest -q
-
-cd ../worker
-./setup.sh
-. .venv/bin/activate
-python -m pytest -q
+./agent_eva.sh test
 ```
 
-The Windows worker setup also provides `python -m pytest -q` inside its activated virtual environment.
+Or run a single suite:
 
-## 10. M0 limitations and safety boundary
+```bash
+(cd server && .venv/bin/python -m pytest -v)
+(cd worker && .venv/bin/python -m pytest -v)
+```
 
-M0 supports only the built-in `ping` task. It does not execute shell commands, edit source files, compile code, run arbitrary tests or perform deployments. Workspace validation is a path-boundary check, not a sandbox. The shared-token authentication is suitable only as an initial trusted-LAN prototype; later milestones must add stronger per-worker identity, TLS, token rotation, approval policies and sandboxing.
+## 8. M1.3 project and workspace management
 
-The worker reports basic host metadata and installed tool availability for future scheduling, but M0 does not yet make capability-aware scheduling decisions. Task claims use expiring leases so a task can return to the queue after a worker disappears. This is a foundation for recovery, not a guarantee of exactly-once execution for future long-running tasks.
+- Projects can be created, inspected, renamed, reassigned to a registered primary worker, archived and restored.
+- A project can have a distinct absolute workspace path on each registered worker. Mappings can be added or removed; the primary worker mapping cannot be removed until the primary worker is changed.
+- Workspace validation is worker-confirmed. The server sends each worker its mapped project paths during heartbeat; the worker verifies that each path is inside its configured workspace roots, exists as a directory and is readable/writable. Results return on the next heartbeat.
+- Validation is advisory and time-sensitive. A path can become unavailable after validation; task execution still performs its own workspace-root guard.
+- A project with task history cannot be hard-deleted. Archive it instead, preserving task history. Archived projects cannot receive new tasks or workspace changes until restored.
+- Project database changes use additive migrations; existing M0/M1 projects and tasks are retained.
 
-## 11. Next milestone
+The dashboard provides project details, archive/restore, worker mapping, path-validation requests and guarded delete actions.
 
-After M0 passes on the actual HP, Alienware and iPad environment, M1 will improve backend reliability, build the functional responsive dashboard, strengthen task lifecycle management, and expand audit/approval capabilities. AI inference is deliberately not part of M0; HP CPU and Alienware RTX 5060 GPU will be benchmarked before choosing a local model runtime.
+## 9. M1.2 limitations
+
+- Only `ping` tasks are supported.
+- Running-task cancellation is not offered because the current worker protocol has no cooperative cancellation channel.
+- No arbitrary command execution, source-file modification, build/test runner or AI inference.
+- Shared bearer-token authentication is still a trusted-LAN prototype. TLS, per-worker credentials, token rotation and production-grade sandboxing remain future work.
+
+
+## 10. M2 VS Code extension
+
+The independent extension lives in `vscode-extension/`. It uses the existing HP REST API and stores the shared token in VS Code Secret Storage. On Alienware, configure the HP private-LAN URL (for example `http://192.168.1.12:8765`), then open a folder mapped to the Alienware worker. The extension detects the project from its registered workspace mapping, displays workers and recent tasks, and can queue the existing harmless ping task after confirmation. It can browse local workspace files, but it does not upload or modify source files.
+
+See [`vscode-extension/README.md`](vscode-extension/README.md) for installation and setup. M2 does not enable AI inference, arbitrary commands, builds, tests or source modification.
