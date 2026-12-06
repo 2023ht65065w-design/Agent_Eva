@@ -10,5 +10,14 @@ for component in server worker; do
   fi
   (cd "$ROOT/$component" && .venv/bin/python -m pytest -v)
 done
+
+if command -v node >/dev/null 2>&1; then
+  echo
+  echo "========== Agent_Eva VS Code extension tests =========="
+  (cd "$ROOT/vscode-extension" && npm test)
+else
+  echo "WARNING: Node.js not found; skipped VS Code extension tests."
+fi
+
 echo
- echo "All Agent_Eva test suites passed."
+echo "All available Agent_Eva test suites passed."

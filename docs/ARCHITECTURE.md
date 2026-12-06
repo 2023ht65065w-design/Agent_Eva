@@ -76,3 +76,15 @@ M1.2 does not introduce AI agent roles or inference. The strict policy is record
 - Validation results are observations, not guarantees. The worker rechecks the workspace boundary immediately before a task.
 - Hard deletion is blocked when task history exists. Archiving preserves all related task and event records.
 - Schema changes are additive and preserve existing project/task records.
+
+
+## M2 independent VS Code extension
+
+- The VS Code extension is an independent client of the existing FastAPI control plane; it does not host or replace server/worker responsibilities.
+- It authenticates using the existing shared bearer token, stored in VS Code Secret Storage, and reads the existing project, worker and task APIs.
+- It identifies the current project by matching the opened workspace path against `worker_workspaces`; a manual project selection is available when path matching is unavailable.
+- Workspace file browsing is local to VS Code. File contents are not uploaded to the server.
+- The only task submission exposed in M2 is the existing explicitly confirmed built-in `ping` task.
+- No source writes, arbitrary commands, build/test execution, deployment or model inference are enabled.
+- The extension is a presentation/control client; workers still initiate all worker communications and the HP server remains the control plane.
+- The strict global single-active-AI-agent policy remains mandatory for future agent runtime implementation; M2 does not introduce AI agents or inference.
