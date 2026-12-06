@@ -1,11 +1,11 @@
-# Agent_Eva — M1.3 Project & Workspace Management
+# Agent_Eva — M1.3 Project & Workspace Management + M2 VS Code Extension
 
 **Architecture:** local-first distributed engineering platform  
 **Control plane:** HP Ubuntu laptop  
 **Workers:** HP Ubuntu local worker and Alienware Windows/Ubuntu worker  
 **Dashboard:** browser on HP, Alienware or iPad over the trusted private LAN
 
-M1.3 adds project lifecycle management, worker-specific workspace mapping management, worker-confirmed workspace validation, and safe project archival/deletion. It preserves M1.2 capability-aware worker scheduling and the frozen architecture. It preserves M1.1 reliability features and the frozen HP-control-plane / worker-initiated architecture.
+M1.3 adds project lifecycle management, worker-specific workspace mapping management, worker-confirmed workspace validation, and safe project archival/deletion. M2 adds an independent VS Code extension that connects to the existing control plane, detects the opened project workspace, and displays project/worker/task status. It preserves M1.2 capability-aware worker scheduling and the frozen architecture. It preserves M1.1 reliability features and the frozen HP-control-plane / worker-initiated architecture.
 
 > **Safety boundary remains unchanged:** workers execute only the built-in `ping` task. No arbitrary shell execution, source editing, build/test execution or deployment is enabled in this release. Workspace path validation is a guardrail, not a security sandbox.
 
@@ -186,3 +186,10 @@ The dashboard provides project details, archive/restore, worker mapping, path-va
 - Running-task cancellation is not offered because the current worker protocol has no cooperative cancellation channel.
 - No arbitrary command execution, source-file modification, build/test runner or AI inference.
 - Shared bearer-token authentication is still a trusted-LAN prototype. TLS, per-worker credentials, token rotation and production-grade sandboxing remain future work.
+
+
+## 10. M2 VS Code extension
+
+The independent extension lives in `vscode-extension/`. It uses the existing HP REST API and stores the shared token in VS Code Secret Storage. On Alienware, configure the HP private-LAN URL (for example `http://192.168.1.12:8765`), then open a folder mapped to the Alienware worker. The extension detects the project from its registered workspace mapping, displays workers and recent tasks, and can queue the existing harmless ping task after confirmation. It can browse local workspace files, but it does not upload or modify source files.
+
+See [`vscode-extension/README.md`](vscode-extension/README.md) for installation and setup. M2 does not enable AI inference, arbitrary commands, builds, tests or source modification.

@@ -21,4 +21,11 @@ for component in server worker; do
     "$ROOT/$component"
 done
 
+if command -v node >/dev/null 2>&1; then
+  echo "Checking Agent_Eva VS Code extension..."
+  (cd "$ROOT/vscode-extension" && npm run check)
+else
+  echo "WARNING: Node.js not found; skipped VS Code extension syntax checks."
+fi
+
 echo "Build completed successfully."
