@@ -1,11 +1,11 @@
-# Agent_Eva — M1.1 Reliability Release
+# Agent_Eva — M1.3 Project & Workspace Management
 
 **Architecture:** local-first distributed engineering platform  
 **Control plane:** HP Ubuntu laptop  
 **Workers:** HP Ubuntu local worker and Alienware Windows/Ubuntu worker  
 **Dashboard:** browser on HP, Alienware or iPad over the trusted private LAN
 
-M1.1 builds on the working M1.0 control center. It adds bounded task-lease retries, task retry/cancel operations, task event history, and simpler setup/run/test commands.
+M1.3 adds project lifecycle management, worker-specific workspace mapping management, worker-confirmed workspace validation, and safe project archival/deletion. It preserves M1.2 capability-aware worker scheduling and the frozen architecture. It preserves M1.1 reliability features and the frozen HP-control-plane / worker-initiated architecture.
 
 > **Safety boundary remains unchanged:** workers execute only the built-in `ping` task. No arbitrary shell execution, source editing, build/test execution or deployment is enabled in this release. Workspace path validation is a guardrail, not a security sandbox.
 
@@ -99,20 +99,62 @@ Run these from the repository root on HP Ubuntu:
 
 Run server and HP worker in separate terminal windows. Stop either with `Ctrl+C`.
 
-## 6. M1.1 task management
+## 6. M1.2 capability-aware worker management
 
-The dashboard supports:
+Workers report a versioned capability snapshot at registration and refresh it during heartbeat:
 
-- Registering projects against registered workers.
-- Queueing the safe `ping` task.
-- Viewing task attempt counts and recent results.
-- Cancelling tasks that are still queued.
-- Retrying failed or cancelled tasks as a new linked task.
-- Viewing a task's event timeline.
+- OS, release, machine architecture, Python version, CPU model/count and normalized load estimate.
+- Total and available physical memory.
+- Total/free disk space on the first configured workspace volume.
+- NVIDIA detection and GPU model/memory when `nvidia-smi` is available.
+- Availability of common development tools such as Git, CMake, Ninja, GCC/G++, Clang, Python, pytest and Node.
 
-The API also supports bounded lease recovery. A task has a configurable `max_attempts` from 1 to 5 (default 2). If a worker disappears while holding a task, its lease expires; the scheduler requeues it while attempts remain, otherwise it marks the task failed. A worker-reported failure is not automatically retried; the user can explicitly retry it from the dashboard.
+Projects retain the original primary worker/workspace fields. To make the same project available on multiple workers, register a mapping from worker IDs to absolute workspace paths in the optional `worker_workspaces` JSON field. Every mapped worker must already be registered. The path must resolve under that worker's configured workspace roots when a task is executed; the worker's configured root itself must exist.
 
-## 7. Run automated tests
+Tasks support two assignment modes:
+
+- **Manual:** assigned to the project's primary worker (or an explicitly supplied worker ID with a registered project workspace).
+- **Automatic:** any online worker that has a workspace mapping for the project and satisfies the requested minimum available RAM, required tools and NVIDIA requirement may claim the task. The worker-pull protocol and SQLite atomic claim ensure that only one worker claims a given task.
+
+An automatic task remains queued if no online worker satisfies its requirements. It is not silently sent to an unsuitable worker.
+
+The dashboard shows CPU, RAM, disk and GPU summaries, and exposes assignment/resource requirement controls. M1.2 still supports only the harmless `ping` task; resource requirements validate worker eligibility, not actual workload performance.
+
+## 7. Strict AI-agent execution policy
+
+This is a mandatory architecture constraint for future AI-agent roles and orchestration:
+
+- Exactly one AI agent may be active globally across Agent_Eva.
+- Manager, Developer, Tester and future roles must run sequentially, never in parallel.
+- Inactive agents remain suspended and must not run inference, background loops or polling.
+- Handoff must checkpoint state and release a centrally coordinated global execution permit before another agent starts.
+- Multiple worker daemons may maintain low-cost heartbeats and report capabilities; that does not authorize concurrent AI-agent execution.
+
+M1.2 does not yet introduce AI agent roles or model inference. See `docs/AGENT_EXECUTION_POLICY.md`.
+
+## 8. M1.3 project and workspace management
+
+- Projects can be created, inspected, renamed, reassigned to a registered primary worker, archived and restored.
+- A project can have a distinct absolute workspace path on each registered worker. Mappings can be added or removed; the primary worker mapping cannot be removed until the primary worker is changed.
+- Workspace validation is worker-confirmed. The server sends each worker its mapped project paths during heartbeat; the worker verifies that each path is inside its configured workspace roots, exists as a directory and is readable/writable. Results return on the next heartbeat.
+- Validation is advisory and time-sensitive. A path can become unavailable after validation; task execution still performs its own workspace-root guard.
+- A project with task history cannot be hard-deleted. Archive it instead, preserving task history. Archived projects cannot receive new tasks or workspace changes until restored.
+- Project database changes use additive migrations; existing M0/M1 projects and tasks are retained.
+
+The dashboard provides project details, archive/restore, worker mapping, path-validation requests and guarded delete actions.
+
+## 9. M1.2 limitations
+
+- Only `ping` tasks are supported.
+- Automatic assignment is pull-based: eligible workers compete to claim queued work; it is not a predictive performance optimizer.
+- CPU load is a lightweight normalized load estimate where the OS exposes it; it is not a cross-platform benchmark.
+- NVIDIA details depend on `nvidia-smi`; GPU utilization telemetry is not yet collected.
+- Running-task cancellation is not offered because the worker protocol has no cooperative cancellation channel.
+- No arbitrary command execution, source-file modification, build/test runner or AI inference.
+- Global AI-agent execution permit enforcement will be implemented with the future AI-agent runtime; the single-active-agent rule is already frozen as mandatory architecture policy.
+- Shared bearer-token authentication remains a trusted-LAN prototype. Do not expose the service publicly.
+
+## 9. Run automated tests
 
 From the repository root on HP Ubuntu:
 
@@ -127,7 +169,18 @@ Or run a single suite:
 (cd worker && .venv/bin/python -m pytest -v)
 ```
 
-## 8. M1.1 limitations
+## 8. M1.3 project and workspace management
+
+- Projects can be created, inspected, renamed, reassigned to a registered primary worker, archived and restored.
+- A project can have a distinct absolute workspace path on each registered worker. Mappings can be added or removed; the primary worker mapping cannot be removed until the primary worker is changed.
+- Workspace validation is worker-confirmed. The server sends each worker its mapped project paths during heartbeat; the worker verifies that each path is inside its configured workspace roots, exists as a directory and is readable/writable. Results return on the next heartbeat.
+- Validation is advisory and time-sensitive. A path can become unavailable after validation; task execution still performs its own workspace-root guard.
+- A project with task history cannot be hard-deleted. Archive it instead, preserving task history. Archived projects cannot receive new tasks or workspace changes until restored.
+- Project database changes use additive migrations; existing M0/M1 projects and tasks are retained.
+
+The dashboard provides project details, archive/restore, worker mapping, path-validation requests and guarded delete actions.
+
+## 9. M1.2 limitations
 
 - Only `ping` tasks are supported.
 - Running-task cancellation is not offered because the current worker protocol has no cooperative cancellation channel.

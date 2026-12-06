@@ -31,3 +31,9 @@ Thumbs.db
 # Build artifacts
 build/
 dist/
+
+# Python generated files
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
