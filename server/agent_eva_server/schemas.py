@@ -47,3 +47,9 @@ class ProjectUpdate(BaseModel):
 
 class WorkspaceMapping(BaseModel):
     workspace: str = Field(min_length=1, max_length=1000)
+
+
+class AIGenerateRequest(BaseModel):
+    prompt: str = Field(min_length=1, max_length=20000)
+    model: str | None = Field(default=None, min_length=1, max_length=200)
+    system: str | None = Field(default=None, max_length=4000)

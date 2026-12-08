@@ -392,3 +392,86 @@ def test_worker_heartbeat_receives_workspace_validation_requests(monkeypatch, tm
     }})
     project = c.get("/api/v1/projects/demo", headers=hdr()).json()
     assert project["workspace_validation"]["hp-local"]["exists"] is True
+
+
+def test_ai_runtime_status_requires_auth_and_reports_sequential_policy(monkeypatch, tmp_path):
+    c, _, _ = setup_client(monkeypatch, tmp_path)
+    assert c.get("/api/v1/ai/runtime/status").status_code == 401
+    import agent_eva_server.ai_runtime as runtime
+    monkeypatch.setattr(runtime, "runtime_status", lambda: {
+        "provider": "ollama", "available": True, "endpoint": "http://127.0.0.1:11434",
+        "configured_model": "qwen2.5-coder:3b", "model_configured": True,
+        "models": [{"name": "qwen2.5-coder:3b", "size": 1}], "message": "Local runtime reachable",
+    })
+    response = c.get("/api/v1/ai/runtime/status", headers=hdr())
+    assert response.status_code == 200
+    assert response.json()["execution_policy"]["max_active_ai_agents"] == 1
+    assert response.json()["execution_policy"]["allow_parallel_ai_agents"] is False
+
+
+def test_ai_generate_requires_installed_local_model(monkeypatch, tmp_path):
+    c, _, _ = setup_client(monkeypatch, tmp_path)
+    import agent_eva_server.ai_runtime as runtime
+    monkeypatch.setattr(runtime, "runtime_status", lambda: {
+        "available": True, "models": [{"name": "qwen2.5-coder:3b"}],
+    })
+    response = c.post("/api/v1/ai/generate", headers=hdr(), json={"prompt": "hello", "model": "missing:latest"})
+    assert response.status_code == 400
+    assert "not installed" in response.json()["detail"]
+
+
+def test_ai_generate_uses_one_global_inference_permit(monkeypatch, tmp_path):
+    c, _, _ = setup_client(monkeypatch, tmp_path)
+    import agent_eva_server.ai_runtime as runtime
+    monkeypatch.setattr(runtime, "runtime_status", lambda: {
+        "available": True, "models": [{"name": "qwen2.5-coder:3b"}],
+    })
+    monkeypatch.setattr(runtime, "generate", lambda model, prompt, system=None: {
+        "response": "local response", "done": True, "total_duration": 123,
+    })
+    response = c.post("/api/v1/ai/generate", headers=hdr(), json={
+        "prompt": "hello", "model": "qwen2.5-coder:3b",
+    })
+    assert response.status_code == 200
+    assert response.json()["response"] == "local response"
+    assert response.json()["execution_policy"] == "SEQUENTIAL"
+    owner, _ = runtime.acquire_global_inference_lease()
+    assert owner is not None
+    blocked_owner, _ = runtime.acquire_global_inference_lease()
+    assert blocked_owner is None
+    runtime.release_global_inference_lease(owner)
+
+
+def test_ai_generate_returns_service_unavailable_when_runtime_is_down(monkeypatch, tmp_path):
+    c, _, _ = setup_client(monkeypatch, tmp_path)
+    import agent_eva_server.ai_runtime as runtime
+    monkeypatch.setattr(runtime, "runtime_status", lambda: {
+        "available": False, "message": "Local runtime is unavailable",
+    })
+    response = c.post("/api/v1/ai/generate", headers=hdr(), json={"prompt": "hello"})
+    assert response.status_code == 503
+
+
+def test_global_inference_lease_recovers_expired_owner(monkeypatch, tmp_path):
+    c, _, database = setup_client(monkeypatch, tmp_path)
+    import agent_eva_server.ai_runtime as runtime
+    with database.connect() as db:
+        db.execute(
+            "UPDATE ai_execution_lock SET owner_id=?,lease_expires_at=?,fencing_token=? WHERE lock_id=1",
+            ("crashed-owner", "2000-01-01T00:00:00+00:00", 7),
+        )
+    owner, token = runtime.acquire_global_inference_lease()
+    assert owner is not None
+    assert token == 8
+    runtime.release_global_inference_lease(owner)
+
+
+def test_local_runtime_rejects_public_endpoint(monkeypatch):
+    import agent_eva_server.ai_runtime as runtime
+    monkeypatch.setenv("AGENT_EVA_OLLAMA_URL", "http://8.8.8.8:11434")
+    try:
+        runtime.request_json("/api/tags")
+    except RuntimeError as exc:
+        assert "private" in str(exc).lower()
+    else:
+        raise AssertionError("Public runtime endpoint must be rejected")
