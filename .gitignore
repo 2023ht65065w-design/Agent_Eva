@@ -37,3 +37,4 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 .venv/
+\n# Agent_Eva runtime artifacts\nserver/agent_eva.db\n*.db-wal\n*.db-shm\n

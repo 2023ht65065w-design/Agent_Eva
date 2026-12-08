@@ -9,9 +9,10 @@ from fastapi.responses import HTMLResponse
 
 from .config import SHARED_TOKEN
 from .database import connect, init_db
-from .schemas import ProjectCreate, ProjectUpdate, WorkspaceMapping, TaskCreate, TaskResult, WorkerHeartbeat, WorkerRegister
+from .schemas import AIGenerateRequest, ProjectCreate, ProjectUpdate, WorkspaceMapping, TaskCreate, TaskResult, WorkerHeartbeat, WorkerRegister
+from . import ai_runtime
 
-APP_VERSION = "0.6.0"
+APP_VERSION = "0.7.0"
 TASK_LEASE_SECONDS = 60
 WORKER_ONLINE_SECONDS = 45
 
@@ -114,6 +115,52 @@ def dashboard():
     from pathlib import Path
     page = Path(__file__).with_name("dashboard.html")
     return page.read_text(encoding="utf-8")
+
+
+@app.get("/api/v1/ai/runtime/status")
+def ai_runtime_status(authorization: str | None = Header(default=None)):
+    authenticate(authorization)
+    status = ai_runtime.runtime_status()
+    status["execution_policy"] = {
+        "mode": "SEQUENTIAL",
+        "max_active_ai_agents": 1,
+        "allow_parallel_ai_agents": False,
+        "scope": "GLOBAL_AGENT_EVA_PLATFORM",
+    }
+    return status
+
+
+@app.post("/api/v1/ai/generate")
+def ai_generate(body: AIGenerateRequest, authorization: str | None = Header(default=None)):
+    authenticate(authorization)
+    status = ai_runtime.runtime_status()
+    if not status["available"]:
+        raise HTTPException(503, status["message"])
+    model = (body.model or ai_runtime.configured_model()).strip()
+    if not model:
+        raise HTTPException(400, "No model selected. Set AGENT_EVA_MODEL or provide a model name.")
+    available_models = {item["name"] for item in status["models"]}
+    if model not in available_models:
+        raise HTTPException(400, f"Model '{model}' is not installed in the configured local runtime.")
+    owner, fencing_token = ai_runtime.acquire_global_inference_lease()
+    if owner is None:
+        raise HTTPException(409, "Another Agent_Eva inference is active. Global sequential execution is enforced.")
+    try:
+        try:
+            result = ai_runtime.generate(model, body.prompt, body.system)
+        except RuntimeError as exc:
+            raise HTTPException(502, str(exc)) from exc
+        return {
+            "provider": "ollama",
+            "model": model,
+            "response": result.get("response", ""),
+            "done": bool(result.get("done", False)),
+            "total_duration_ns": result.get("total_duration"),
+            "fencing_token": fencing_token,
+            "execution_policy": "SEQUENTIAL",
+        }
+    finally:
+        ai_runtime.release_global_inference_lease(owner)
 
 
 @app.post("/api/v1/workers/register")

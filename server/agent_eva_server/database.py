@@ -73,6 +73,14 @@ def init_db():
               created_at TEXT NOT NULL,
               FOREIGN KEY(task_id) REFERENCES tasks(task_id)
             );
+            CREATE TABLE IF NOT EXISTS ai_execution_lock (
+              lock_id INTEGER PRIMARY KEY CHECK(lock_id = 1),
+              owner_id TEXT,
+              lease_expires_at TEXT,
+              fencing_token INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT OR IGNORE INTO ai_execution_lock(lock_id,owner_id,lease_expires_at,fencing_token)
+              VALUES(1,NULL,NULL,0);
             """
         )
         _add_column_if_missing(db, "workers", "metadata_json", "TEXT NOT NULL DEFAULT '{}'" )
