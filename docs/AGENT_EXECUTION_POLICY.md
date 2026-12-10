@@ -23,3 +23,10 @@ SCOPE = GLOBAL_AGENT_EVA_PLATFORM
 ## Scope distinction
 
 This rule limits AI-agent execution. It does not prohibit multiple worker daemons from maintaining low-cost authenticated heartbeats and reporting hardware capabilities. It also does not imply that M1.2 already contains AI agents; M1.2 remains a worker-management and safe ping milestone.
+
+
+## M3 enforcement foundation
+
+M3 introduces a singleton `ai_execution_lock` table and a server-side lease used by every inference request exposed through the local AI adapter. The lease is shared across the Agent_Eva control plane, not allocated independently to each worker. Requests that cannot acquire the permit are rejected rather than queued for concurrent execution. The lease has an expiry to permit recovery after process failure.
+
+This is an inference serialization foundation, not a claim that Manager/Developer/Tester agent lifecycle, checkpointing, handoff or suspension has already been implemented. Those remain future requirements and must use the same global permit.

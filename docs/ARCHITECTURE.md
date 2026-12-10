@@ -88,3 +88,13 @@ M1.2 does not introduce AI agent roles or inference. The strict policy is record
 - No source writes, arbitrary commands, build/test execution, deployment or model inference are enabled.
 - The extension is a presentation/control client; workers still initiate all worker communications and the HP server remains the control plane.
 - The strict global single-active-AI-agent policy remains mandatory for future agent runtime implementation; M2 does not introduce AI agents or inference.
+
+
+## M3 local AI runtime extension
+
+- The HP FastAPI control plane exposes an authenticated adapter to an Ollama-compatible local/private-LAN inference runtime.
+- Runtime selection is configured by `AGENT_EVA_OLLAMA_URL` and `AGENT_EVA_MODEL`; no cloud provider or cloud fallback is present.
+- Runtime status reports endpoint reachability and installed model names. The dashboard displays availability and the execution policy.
+- All inference requests acquire one SQLite-coordinated global execution lease. The singleton lease is platform-wide, not per worker. Concurrent inference is rejected; expired leases can be reclaimed after a crash.
+- The M3 adapter accepts prompt/system text only. It does not provide tools, filesystem access, shell execution, source editing or agent orchestration.
+- Hardware placement (HP CPU vs Alienware NVIDIA GPU) remains a measured deployment decision. The runtime endpoint can be local to HP or hosted on a trusted private-LAN node.

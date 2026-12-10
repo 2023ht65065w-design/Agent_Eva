@@ -193,3 +193,26 @@ The dashboard provides project details, archive/restore, worker mapping, path-va
 The independent extension lives in `vscode-extension/`. It uses the existing HP REST API and stores the shared token in VS Code Secret Storage. On Alienware, configure the HP private-LAN URL (for example `http://192.168.1.12:8765`), then open a folder mapped to the Alienware worker. The extension detects the project from its registered workspace mapping, displays workers and recent tasks, and can queue the existing harmless ping task after confirmation. It can browse local workspace files, but it does not upload or modify source files.
 
 See [`vscode-extension/README.md`](vscode-extension/README.md) for installation and setup. M2 does not enable AI inference, arbitrary commands, builds, tests or source modification.
+
+
+## 11. M3 local AI runtime
+
+M3 adds an optional local inference adapter for an Ollama-compatible runtime. It does not add a cloud provider or silently fall back to a hosted model.
+
+Configure the server environment before starting the HP control plane:
+
+```bash
+export AGENT_EVA_OLLAMA_URL="http://127.0.0.1:11434"
+export AGENT_EVA_MODEL="your-installed-model"
+./agent_eva.sh server
+```
+
+The runtime may be hosted on HP or on another trusted private-LAN machine (for example Alienware); in that case set `AGENT_EVA_OLLAMA_URL` to that machine's Ollama endpoint and allow only the required private-LAN access. Do not expose the model runtime or Agent_Eva server to the public internet.
+
+Authenticated endpoints:
+- `GET /api/v1/ai/runtime/status` — runtime reachability, installed models and global execution policy.
+- `POST /api/v1/ai/generate` — one bounded prompt request to an installed local model.
+
+The database contains one global inference lease shared by all callers. Concurrent inference requests are rejected with HTTP 409 while the permit is held. Expired leases can be recovered after a server crash. This is the sequential inference foundation; it does not yet create Manager/Developer/Tester agents or autonomous coding workflows.
+
+M3 deliberately does not enable source modification, arbitrary command execution, build/test execution, tool calling, RAG or multi-agent orchestration. Model installation and hardware benchmarking are deployment steps and must be validated on HP and Alienware separately.
