@@ -13,4 +13,4 @@ where = ["."]
 include = ["agent_eva_server*"]
 
 [tool.setuptools.package-data]
-agent_eva_server = ["dashboard.html"]
+agent_eva_server = ["dashboard.html", "favicon.svg"]
