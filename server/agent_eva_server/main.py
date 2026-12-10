@@ -117,6 +117,14 @@ def dashboard():
     return page.read_text(encoding="utf-8")
 
 
+@app.get("/favicon.svg", include_in_schema=False)
+def favicon():
+    from fastapi.responses import Response
+    from pathlib import Path
+    icon = Path(__file__).with_name("favicon.svg")
+    return Response(icon.read_text(encoding="utf-8"), media_type="image/svg+xml")
+
+
 @app.get("/api/v1/ai/runtime/status")
 def ai_runtime_status(authorization: str | None = Header(default=None)):
     authenticate(authorization)

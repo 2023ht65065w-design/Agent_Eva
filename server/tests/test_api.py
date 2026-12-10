@@ -43,6 +43,29 @@ def test_health_and_landing_page(monkeypatch, tmp_path):
     assert "Agent_Eva Control Center" in c.get("/").text
 
 
+
+
+def test_dashboard_favicon_is_served_as_svg(monkeypatch, tmp_path):
+    c, _, _ = setup_client(monkeypatch, tmp_path)
+    response = c.get("/favicon.svg")
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("image/svg+xml")
+    assert "<svg" in response.text
+    assert "Agent_Eva" not in response.text  # Icon is a compact brand mark, not a page.
+
+
+def test_dashboard_includes_responsive_and_runtime_ui(monkeypatch, tmp_path):
+    c, _, _ = setup_client(monkeypatch, tmp_path)
+    response = c.get("/")
+    assert response.status_code == 200
+    page = response.text
+    assert 'name="viewport"' in page
+    assert 'href="/favicon.svg"' in page
+    assert "@media(max-width:600px)" in page
+    assert "Local AI runtime" in page
+    assert "refreshInFlight" in page
+
+
 def test_private_read_endpoints_require_auth(monkeypatch, tmp_path):
     c, _, _ = setup_client(monkeypatch, tmp_path)
     assert c.get("/api/v1/workers").status_code == 401

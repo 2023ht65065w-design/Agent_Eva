@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Agent_Eva · Control Center</title>
+<title>Agent_Eva · Control Center</title><meta name="theme-color" content="#0b1020"><link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <style>
 :root{color-scheme:dark;font-family:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;background:#0b1020;color:#e8edf7}
 *{box-sizing:border-box}body{margin:0 auto;max-width:1280px;padding:28px 22px 60px}header{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;margin-bottom:24px}
@@ -11,8 +11,52 @@ input,select,button{font:inherit;border-radius:9px;padding:10px 12px;border:1px 
 form{display:grid;gap:5px}.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.row>*{flex:1}.toolbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.toolbar input{max-width:420px;margin:0}
 table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:left;padding:10px 8px;border-bottom:1px solid #293650;vertical-align:top}th{color:#aab8d0;font-weight:600}.scroll{overflow:auto}.pill{display:inline-block;border-radius:99px;padding:3px 9px;font-size:11px;background:#26334b}.online,.completed{color:#86efac}.offline,.failed{color:#fca5a5}.queued{color:#fcd34d}.running{color:#93c5fd}.hidden{display:none}.notice{padding:10px 12px;border-radius:9px;background:#1c2940;margin:12px 0}.error{color:#fecaca}.empty{color:#9aa8bf;padding:16px 0}
 @media(max-width:600px){body{padding:18px 12px 40px}h1{font-size:25px}th,td{padding:8px 5px}}
+
+/* M4.1 dashboard refinement */
+:root{font-size:15px;--surface:#121a2d;--surface-raised:#172238;--border:#2c3c59;--accent:#818cf8}
+body{max-width:1440px;padding:30px clamp(14px,2.5vw,34px) 64px}
+header{position:relative;padding-bottom:18px;border-bottom:1px solid var(--border)}
+header h1{letter-spacing:-.035em}
+.panel,.stat{box-shadow:0 8px 24px rgba(0,0,0,.12)}
+.panel{min-width:0}
+.stats{grid-template-columns:repeat(auto-fit,minmax(min(100%,175px),1fr))}
+.stat strong{font-size:clamp(24px,2vw,32px);letter-spacing:-.03em}
+.grid{grid-template-columns:repeat(2,minmax(0,1fr));align-items:start}
+.grid>.wide{grid-column:1/-1}
+.panel h2{display:flex;align-items:center;gap:8px}
+input:focus,select:focus,button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+button{transition:filter .15s ease,transform .15s ease}
+button:hover:not(:disabled){filter:brightness(1.14)}
+button:active:not(:disabled){transform:translateY(1px)}
+table{min-width:650px}
+#taskRows td:last-child{min-width:140px}
+#aiRuntimeStatus{line-height:1.9;overflow-wrap:anywhere}
+#connection{font-variant-numeric:tabular-nums}
+#login{max-width:620px;margin:36px auto}
+#login .row{align-items:stretch}
+#login .row input{min-width:0}
+.notice{overflow-wrap:anywhere}
+.empty{text-align:center}
+@media(max-width:900px){body{padding:22px 16px 48px}.grid{grid-template-columns:1fr}.grid>.wide{grid-column:auto}.panel{padding:16px}}
+@media(max-width:600px){
+ body{padding:16px 12px 36px}
+ header{align-items:flex-start}
+ header .toolbar{width:100%}
+ header .toolbar button{flex:1}
+ h1{font-size:24px}
+ .stats{grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}
+ .stat{padding:13px}
+ .stat strong{font-size:24px}
+ .panel{padding:14px;border-radius:12px}
+ .row{align-items:stretch}
+ .row>*{min-width:0}
+ #login .row{flex-direction:column}
+ #login .row button{width:100%}
+}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{scroll-behavior:auto!important;transition:none!important}}
+
 </style></head><body>
-<header><div><div class="eyebrow">LOCAL-FIRST · DISTRIBUTED ENGINEERING PLATFORM</div><h1>Agent_Eva Control Center</h1><div class="muted">M1.3 · Project & workspace management</div></div><div class="toolbar"><span id="connection" class="pill">Not connected</span><button class="secondary" id="refresh">Refresh</button><button class="secondary" id="logout">Lock dashboard</button></div></header>
+<header><div><div class="eyebrow">LOCAL-FIRST · DISTRIBUTED ENGINEERING PLATFORM</div><h1>Agent_Eva Control Center</h1><div class="muted">M4.1 · Dashboard reliability & responsive UI</div></div><div class="toolbar"><span id="connection" class="pill">Not connected</span><button class="secondary" id="refresh">Refresh</button><button class="secondary" id="logout">Lock dashboard</button></div></header>
 <section class="panel" id="login"><h2>Connect to your Agent_Eva server</h2><p class="muted">Enter the shared server token. It is kept only in this browser tab session.</p><div class="row"><input id="token" type="password" autocomplete="off" placeholder="Shared token"><button id="connect">Connect</button></div><div id="loginError" class="notice error hidden"></div></section>
 <div id="app" class="hidden">
 <div class="stats">
@@ -37,14 +81,14 @@ table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:left;p
 <section class="panel wide"><h2>Recent tasks</h2><div class="scroll"><table><thead><tr><th>Task</th><th>Project</th><th>Worker</th><th>Type</th><th>Status</th><th>Created</th><th>Result</th><th>Actions</th></tr></thead><tbody id="taskRows"></tbody></table></div></section>
 </div></div>
 <script>
-const $=id=>document.getElementById(id);let token=sessionStorage.getItem('agent_eva_token')||'';let data=null;
+const $=id=>document.getElementById(id);let token=sessionStorage.getItem('agent_eva_token')||'';let data=null;let refreshInFlight=false;
 function esc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function auth(){return {'Authorization':'Bearer '+token,'Content-Type':'application/json'};}
 function showApp(ok){$('login').classList.toggle('hidden',ok);$('app').classList.toggle('hidden',!ok);$('connection').textContent=ok?'Connected':'Not connected';}
 async function api(path,opts={}){const r=await fetch(path,{...opts,headers:{...auth(),...(opts.headers||{})}});if(r.status===401){logout();throw Error('Authentication failed. Re-enter the shared token.');}let body;try{body=await r.json()}catch{body={}}if(!r.ok)throw Error(body.detail||('HTTP '+r.status));return body;}
 function time(v){if(!v)return '—';const d=new Date(v);return isNaN(d)?esc(v):d.toLocaleString();}
 async function refreshAIRuntime(){try{const r=await api('/api/v1/ai/runtime/status');const models=r.models.map(m=>esc(m.name)).join(', ')||'No models installed';$('aiRuntimeStatus').innerHTML=`<span class="pill ${r.available?'online':'offline'}">${r.available?'Available':'Unavailable'}</span> <strong>${esc(r.provider)}</strong> · ${esc(r.endpoint)}<br>Configured model: ${esc(r.configured_model||'Not selected')}<br>Installed models: ${models}<br>Execution policy: ${esc(r.execution_policy.mode)} · Max active agents: ${esc(r.execution_policy.max_active_ai_agents)} · Parallel agents: ${r.execution_policy.allow_parallel_ai_agents?'Allowed':'Disabled'}<br><span class="muted">${esc(r.message)}</span>`;}catch(e){$('aiRuntimeStatus').textContent='Runtime status unavailable: '+e.message;}}
-async function refresh(){if(!token)return;try{data=await api('/api/v1/overview');render();showApp(true);await refreshAIRuntime();$('connection').textContent='Updated '+new Date().toLocaleTimeString();}catch(e){$('connection').textContent='Connection error';$('loginError').textContent=e.message;$('loginError').classList.remove('hidden');}}
+async function refresh(){if(!token||refreshInFlight)return;refreshInFlight=true;$('refresh').disabled=true;try{data=await api('/api/v1/overview');render();showApp(true);await refreshAIRuntime();$('connection').textContent='Updated '+new Date().toLocaleTimeString();$('connection').classList.remove('offline');}catch(e){$('connection').textContent='Connection error';$('connection').classList.add('offline');$('loginError').textContent=e.message;$('loginError').classList.remove('hidden');}finally{refreshInFlight=false;$('refresh').disabled=false;}}
 function render(){const c=data.counts;$('workersOnline').textContent=c.workers_online;$('workersTotal').textContent='of '+c.workers_total+' registered';$('projectsTotal').textContent=c.projects_total;for(const k of ['queued','running','completed','failed'])$(k).textContent=c.tasks[k]||0;
 $('workerRows').innerHTML=data.workers.map(w=>{const m=w.metadata||{},g=m.gpu||{},d=m.disk||{};const ram=m.memory_available_bytes?Math.round(m.memory_available_bytes/1073741824*10)/10+' GB free':'RAM n/a';const disk=d.free_bytes?Math.round(d.free_bytes/1073741824*10)/10+' GB disk free':'disk n/a';const cpu=m.cpu_count?(m.cpu_count+' cores'):'CPU n/a';return `<tr><td><b>${esc(w.name)}</b><br><span class="muted">${esc(w.worker_id)}</span></td><td>${esc(m.system||'Unknown')}<br>${esc(cpu)} · ${esc(m.cpu_model||'')}</td><td>${esc(ram)}<br>${esc(disk)}<br>${g.available?'GPU: '+esc(g.name||g.vendor):'GPU: unavailable'}</td><td><span class="pill ${esc(w.effective_status)}">${esc(w.effective_status)}</span></td><td>${time(w.last_seen)}</td></tr>`}).join('')||'<tr><td colspan="5" class="empty">No workers registered</td></tr>';
 $('projectRows').innerHTML=data.projects.map(p=>`<tr><td><b>${esc(p.name)}</b><br><span class="muted">${esc(p.project_id)}</span></td><td>${esc(p.worker_name)}</td><td><code>${esc(p.workspace)}</code><br><span class="muted">${Object.keys(p.worker_workspaces||{}).length} worker mapping(s)</span></td><td><span class="pill">${esc(p.status||'active')}</span></td><td class="row"><button class="secondary" data-project-action="details" data-id="${esc(p.project_id)}">Details</button>${p.status==='archived'?`<button class="secondary" data-project-action="restore" data-id="${esc(p.project_id)}">Restore</button>`:`<button class="secondary" data-project-action="archive" data-id="${esc(p.project_id)}">Archive</button>`}<button class="secondary" data-project-action="workspace" data-id="${esc(p.project_id)}">Map worker</button><button class="secondary" data-project-action="validate" data-id="${esc(p.project_id)}">Validate paths</button><button class="secondary" data-project-action="delete" data-id="${esc(p.project_id)}">Delete</button></td></tr>`).join('')||'<tr><td colspan="5" class="empty">No projects registered</td></tr>';
@@ -52,7 +96,7 @@ $('taskRows').innerHTML=data.tasks.map(t=>`<tr><td><code>${esc(t.task_id.slice(0
 $('projectWorker').innerHTML=data.workers.map(w=>`<option value="${esc(w.worker_id)}">${esc(w.name)} (${esc(w.effective_status)})</option>`).join('');$('taskProject').innerHTML=data.projects.filter(p=>(p.status||'active')==='active').map(p=>`<option value="${esc(p.project_id)}">${esc(p.name)} — ${esc(p.worker_name)}</option>`).join('');updateTaskWorkers();}
 function updateTaskWorkers(){const project=(data?.projects||[]).find(p=>p.project_id===$('taskProject').value);const mapping=project?.worker_workspaces||{};const workers=(data?.workers||[]).filter(w=>Object.prototype.hasOwnProperty.call(mapping,w.worker_id));$('taskWorker').innerHTML='<option value="">Project default</option>'+workers.map(w=>`<option value="${esc(w.worker_id)}">${esc(w.name)} (${esc(w.effective_status)})</option>`).join('');}
 $('taskProject').onchange=updateTaskWorkers;
-$('connect').onclick=async()=>{token=$('token').value.trim();if(!token)return;$('loginError').classList.add('hidden');sessionStorage.setItem('agent_eva_token',token);await refresh();};
+$('token').addEventListener('keydown',e=>{if(e.key==='Enter')$('connect').click();});$('connect').onclick=async()=>{token=$('token').value.trim();if(!token)return;$('loginError').classList.add('hidden');sessionStorage.setItem('agent_eva_token',token);await refresh();};
 $('refresh').onclick=refresh;$('logout').onclick=logout;function logout(){token='';sessionStorage.removeItem('agent_eva_token');showApp(false);$('token').value='';}
 $('projectForm').onsubmit=async e=>{e.preventDefault();const b={name:$('projectName').value.trim(),project_id:$('projectId').value.trim(),worker_id:$('projectWorker').value,workspace:$('workspace').value.trim()};try{const mapText=$('workerWorkspaces').value.trim();if(mapText)b.worker_workspaces=JSON.parse(mapText);const r=await api('/api/v1/projects',{method:'POST',body:JSON.stringify(b)});$('projectMessage').textContent='Project registered: '+r.project_id;$('projectMessage').classList.remove('hidden');e.target.reset();await refresh();}catch(err){$('projectMessage').textContent=err.message;$('projectMessage').classList.remove('hidden');}};
 $('taskForm').onsubmit=async e=>{e.preventDefault();try{const r=await api('/api/v1/tasks',{method:'POST',body:JSON.stringify({project_id:$('taskProject').value,task_type:'ping',max_attempts:2,assignment_mode:$('assignmentMode').value,worker_id:$('taskWorker').value||null,min_memory_bytes:Number($('minRam').value||0)*1048576,required_tools:$('requiredTools').value.split(',').map(x=>x.trim()).filter(Boolean),requires_nvidia:$('requiresNvidia').checked})});$('taskMessage').textContent='Task queued: '+r.task_id;$('taskMessage').classList.remove('hidden');await refresh();}catch(err){$('taskMessage').textContent=err.message;$('taskMessage').classList.remove('hidden');}};
