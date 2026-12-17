@@ -98,3 +98,11 @@ M1.2 does not introduce AI agent roles or inference. The strict policy is record
 - All inference requests acquire one SQLite-coordinated global execution lease. The singleton lease is platform-wide, not per worker. Concurrent inference is rejected; expired leases can be reclaimed after a crash.
 - The M3 adapter accepts prompt/system text only. It does not provide tools, filesystem access, shell execution, source editing or agent orchestration.
 - Hardware placement (HP CPU vs Alienware NVIDIA GPU) remains a measured deployment decision. The runtime endpoint can be local to HP or hosted on a trusted private-LAN node.
+
+
+## M4.2 engineering task lifecycle and approval
+
+- Engineering proposals are stored in the existing task/task-event model with title, description, requirements, and acceptance criteria.
+- Engineering proposals move through `pending_approval` to `approved` or `rejected`; decisions are authenticated and audited.
+- `approved` is a governance state only. It is not eligible for worker polling and is not converted to `queued` in M4.2.
+- The worker protocol continues to execute only the built-in `ping` task. Source editing, shell commands, builds, tests, and deployments remain out of scope until later explicitly reviewed milestones.

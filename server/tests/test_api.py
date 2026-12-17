@@ -183,6 +183,7 @@ def test_migrates_earlier_m0_sqlite_schema(monkeypatch, tmp_path):
     assert json.loads(legacy_workspace_map) == {"legacy-worker": "/tmp/legacy"}
     assert legacy_project_status == "active"
     assert event_table is not None
+    assert {"title", "description", "acceptance_criteria_json", "approved_by", "approved_at", "approval_comment"}.issubset(task_columns)
 
 
 def test_dashboard_overview_requires_auth_and_returns_live_summary(monkeypatch, tmp_path):
@@ -498,3 +499,104 @@ def test_local_runtime_rejects_public_endpoint(monkeypatch):
         assert "private" in str(exc).lower()
     else:
         raise AssertionError("Public runtime endpoint must be rejected")
+
+
+def engineering_payload(**overrides):
+    payload = {
+        "project_id": "demo",
+        "title": "Implement bounded queue",
+        "description": "Implement a thread-safe bounded producer-consumer queue in C++17.",
+        "requirements": ["Use std::condition_variable", "Protect shared state with a mutex"],
+        "acceptance_criteria": ["Unit tests cover close while producer is blocked", "No item is inserted after close"],
+    }
+    payload.update(overrides)
+    return payload
+
+
+def test_engineering_task_requires_approval_and_is_not_worker_executable(monkeypatch, tmp_path):
+    c, _, _ = setup_client(monkeypatch, tmp_path)
+    register(c)
+    create_project(c)
+    created = c.post("/api/v1/engineering-tasks", headers=hdr(), json=engineering_payload())
+    assert created.status_code == 200
+    body = created.json()
+    assert body["status"] == "pending_approval"
+    assert body["execution_enabled"] is False
+
+    # Existing worker polling must never claim an engineering proposal.
+    assert c.get("/api/v1/workers/hp-local/tasks/next", headers=hdr()).json()["task"] is None
+    task = next(t for t in c.get("/api/v1/tasks", headers=hdr()).json() if t["task_id"] == body["task_id"])
+    assert task["task_type"] == "engineering"
+    assert task["status"] == "pending_approval"
+    assert task["title"] == "Implement bounded queue"
+    assert len(task["acceptance_criteria"]) == 2
+
+    events = c.get(f"/api/v1/tasks/{body['task_id']}/events", headers=hdr()).json()
+    assert [event["event_type"] for event in events] == ["submitted_for_approval"]
+
+
+def test_engineering_task_approval_does_not_queue_execution(monkeypatch, tmp_path):
+    c, _, _ = setup_client(monkeypatch, tmp_path)
+    register(c)
+    create_project(c)
+    task_id = c.post("/api/v1/engineering-tasks", headers=hdr(), json=engineering_payload()).json()["task_id"]
+
+    approved = c.post(f"/api/v1/engineering-tasks/{task_id}/approve", headers=hdr(), json={"comment": "Scope reviewed"})
+    assert approved.status_code == 200
+    assert approved.json()["status"] == "approved"
+    assert approved.json()["execution_enabled"] is False
+    assert c.get("/api/v1/workers/hp-local/tasks/next", headers=hdr()).json()["task"] is None
+
+    task = next(t for t in c.get("/api/v1/tasks", headers=hdr()).json() if t["task_id"] == task_id)
+    assert task["status"] == "approved"
+    assert task["approved_by"] == "dashboard"
+    assert task["approval_comment"] == "Scope reviewed"
+    events = c.get(f"/api/v1/tasks/{task_id}/events", headers=hdr()).json()
+    assert [event["event_type"] for event in events] == ["submitted_for_approval", "approved"]
+    assert events[-1]["details"]["execution_enabled"] is False
+    assert c.post(f"/api/v1/engineering-tasks/{task_id}/approve", headers=hdr(), json={}).status_code == 409
+
+
+def test_engineering_task_can_be_rejected_once_with_audit_event(monkeypatch, tmp_path):
+    c, _, _ = setup_client(monkeypatch, tmp_path)
+    register(c)
+    create_project(c)
+    task_id = c.post("/api/v1/engineering-tasks", headers=hdr(), json=engineering_payload()).json()["task_id"]
+    rejected = c.post(f"/api/v1/engineering-tasks/{task_id}/reject", headers=hdr(), json={"comment": "Needs clearer scope"})
+    assert rejected.status_code == 200
+    assert rejected.json()["status"] == "rejected"
+    task = next(t for t in c.get("/api/v1/tasks", headers=hdr()).json() if t["task_id"] == task_id)
+    assert task["status"] == "rejected"
+    assert task["approval_comment"] == "Needs clearer scope"
+    assert [e["event_type"] for e in c.get(f"/api/v1/tasks/{task_id}/events", headers=hdr()).json()] == ["submitted_for_approval", "rejected"]
+    assert c.post(f"/api/v1/engineering-tasks/{task_id}/approve", headers=hdr(), json={}).status_code == 409
+
+
+def test_engineering_task_validates_auth_project_and_content(monkeypatch, tmp_path):
+    c, _, _ = setup_client(monkeypatch, tmp_path)
+    assert c.post("/api/v1/engineering-tasks", json=engineering_payload()).status_code == 401
+    register(c)
+    create_project(c)
+    assert c.post("/api/v1/engineering-tasks", headers=hdr(), json=engineering_payload(project_id="missing")).status_code == 404
+    assert c.post("/api/v1/engineering-tasks", headers=hdr(), json=engineering_payload(title="x")).status_code == 422
+    assert c.post("/api/v1/engineering-tasks", headers=hdr(), json=engineering_payload(requirements=[" "])).status_code == 422
+
+
+def test_archived_project_rejects_engineering_task(monkeypatch, tmp_path):
+    c, _, _ = setup_client(monkeypatch, tmp_path)
+    register(c)
+    create_project(c)
+    assert c.post("/api/v1/projects/demo/archive", headers=hdr()).status_code == 200
+    response = c.post("/api/v1/engineering-tasks", headers=hdr(), json=engineering_payload())
+    assert response.status_code == 409
+
+
+def test_dashboard_exposes_engineering_task_approval_workflow(monkeypatch, tmp_path):
+    c, _, _ = setup_client(monkeypatch, tmp_path)
+    page = c.get("/").text
+    assert "Submit engineering task" in page
+    assert "Submit for approval" in page
+    assert "pendingApproval" in page
+    assert "/api/v1/engineering-tasks" in page
+    assert "Click Cancel to abort this decision" in page
+    assert "if(comment===null)return;" in page

@@ -32,6 +32,18 @@ class TaskCreate(BaseModel):
     requires_nvidia: bool = False
 
 
+class EngineeringTaskCreate(BaseModel):
+    project_id: str = Field(min_length=1, max_length=100)
+    title: str = Field(min_length=3, max_length=200)
+    description: str = Field(min_length=10, max_length=10000)
+    requirements: list[str] = Field(min_length=1, max_length=30)
+    acceptance_criteria: list[str] = Field(min_length=1, max_length=30)
+
+
+class TaskApprovalDecision(BaseModel):
+    comment: str | None = Field(default=None, max_length=2000)
+
+
 class TaskResult(BaseModel):
     task_id: str = Field(min_length=1, max_length=100)
     worker_id: str = Field(min_length=1, max_length=100)

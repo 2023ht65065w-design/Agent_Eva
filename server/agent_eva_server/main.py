@@ -9,7 +9,7 @@ from fastapi.responses import HTMLResponse
 
 from .config import SHARED_TOKEN
 from .database import connect, init_db
-from .schemas import AIGenerateRequest, ProjectCreate, ProjectUpdate, WorkspaceMapping, TaskCreate, TaskResult, WorkerHeartbeat, WorkerRegister
+from .schemas import AIGenerateRequest, EngineeringTaskCreate, TaskApprovalDecision, ProjectCreate, ProjectUpdate, WorkspaceMapping, TaskCreate, TaskResult, WorkerHeartbeat, WorkerRegister
 from . import ai_runtime
 
 APP_VERSION = "0.7.0"
@@ -99,9 +99,11 @@ def serialize_task(row):
     item = dict(row)
     raw = item.pop("result_json", None)
     item["result"] = json.loads(raw) if raw else None
-    item["worker_id"] = item.get("assigned_worker_id") or item.get("worker_id")
+    item["worker_id"] = (item.get("assigned_worker_id") if item.get("task_type") == "engineering"
+                         else item.get("assigned_worker_id") or item.get("worker_id"))
     requirements = item.pop("requirements_json", "{}")
     item["requirements"] = json.loads(requirements or "{}")
+    item["acceptance_criteria"] = json.loads(item.pop("acceptance_criteria_json", "[]") or "[]")
     return item
 
 
@@ -427,6 +429,78 @@ def create_task(body: TaskCreate, authorization: str | None = Header(default=Non
             "assignment_mode": body.assignment_mode, "assigned_worker_id": assigned_worker}
 
 
+@app.post("/api/v1/engineering-tasks")
+def create_engineering_task(body: EngineeringTaskCreate, authorization: str | None = Header(default=None)):
+    """Create an approval-gated engineering task; this endpoint never queues worker execution."""
+    authenticate(authorization)
+    task_id = str(uuid4())
+    title = body.title.strip()
+    description = body.description.strip()
+    requirements = [item.strip() for item in body.requirements if item.strip()]
+    criteria = [item.strip() for item in body.acceptance_criteria if item.strip()]
+    if len(title) < 3 or len(description) < 10:
+        raise HTTPException(422, "Title must contain at least 3 characters and description at least 10")
+    if not requirements or not criteria:
+        raise HTTPException(422, "At least one non-empty requirement and acceptance criterion is required")
+    with connect() as db:
+        project = db.execute("SELECT status FROM projects WHERE project_id=?", (body.project_id,)).fetchone()
+        if project is None:
+            raise HTTPException(404, "Project not found")
+        if project["status"] != "active":
+            raise HTTPException(409, "Archived projects cannot receive new engineering tasks")
+        db.execute(
+            """INSERT INTO tasks(task_id,project_id,task_type,status,created_at,max_attempts,
+               assignment_mode,requirements_json,title,description,acceptance_criteria_json)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+            (task_id, body.project_id, "engineering", "pending_approval", now(), 1,
+             "manual", json.dumps({"items": requirements}), title, description, json.dumps(criteria)),
+        )
+        record_event(db, task_id, "submitted_for_approval", "dashboard", {
+            "title": body.title.strip(), "requirements_count": len(requirements),
+            "acceptance_criteria_count": len(criteria)})
+    return {"task_id": task_id, "task_type": "engineering", "status": "pending_approval",
+            "execution_enabled": False}
+
+
+@app.post("/api/v1/engineering-tasks/{task_id}/approve")
+def approve_engineering_task(task_id: str, body: TaskApprovalDecision,
+                             authorization: str | None = Header(default=None)):
+    authenticate(authorization)
+    with connect() as db:
+        row = db.execute("SELECT task_type,status FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "Task not found")
+        if row["task_type"] != "engineering":
+            raise HTTPException(409, "Only engineering tasks use this approval workflow")
+        if row["status"] != "pending_approval":
+            raise HTTPException(409, "Only tasks pending approval can be approved")
+        approved_at = now()
+        db.execute("UPDATE tasks SET status='approved',approved_by='dashboard',approved_at=?,approval_comment=? WHERE task_id=?",
+                   (approved_at, body.comment, task_id))
+        record_event(db, task_id, "approved", "dashboard", {"comment": body.comment,
+                      "execution_enabled": False})
+    return {"task_id": task_id, "status": "approved", "execution_enabled": False,
+            "message": "Approved for a future controlled execution milestone; not dispatched to workers."}
+
+
+@app.post("/api/v1/engineering-tasks/{task_id}/reject")
+def reject_engineering_task(task_id: str, body: TaskApprovalDecision,
+                            authorization: str | None = Header(default=None)):
+    authenticate(authorization)
+    with connect() as db:
+        row = db.execute("SELECT task_type,status FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "Task not found")
+        if row["task_type"] != "engineering":
+            raise HTTPException(409, "Only engineering tasks use this approval workflow")
+        if row["status"] != "pending_approval":
+            raise HTTPException(409, "Only tasks pending approval can be rejected")
+        db.execute("UPDATE tasks SET status='rejected',completed_at=?,approval_comment=? WHERE task_id=?",
+                   (now(), body.comment, task_id))
+        record_event(db, task_id, "rejected", "dashboard", {"comment": body.comment})
+    return {"task_id": task_id, "status": "rejected"}
+
+
 @app.get("/api/v1/workers/{worker_id}/tasks/next")
 def next_task(worker_id: str, authorization: str | None = Header(default=None)):
     authenticate(authorization)
@@ -599,7 +673,7 @@ def overview(authorization: str | None = Header(default=None)):
     workers_out = [serialize_worker(row) for row in worker_rows]
     projects_out = [serialize_project(row) for row in project_rows]
     tasks_out = [serialize_task(row) for row in task_rows]
-    statuses = ("queued", "running", "completed", "failed", "cancelled")
+    statuses = ("queued", "running", "completed", "failed", "cancelled", "pending_approval", "approved", "rejected")
     counts = {status: sum(1 for item in tasks_out if item["status"] == status) for status in statuses}
     return {
         "workers": workers_out,
