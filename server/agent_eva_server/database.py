@@ -73,6 +73,25 @@ def init_db():
               created_at TEXT NOT NULL,
               FOREIGN KEY(task_id) REFERENCES tasks(task_id)
             );
+            CREATE TABLE IF NOT EXISTS engineering_change_sets (
+              change_set_id TEXT PRIMARY KEY,
+              task_id TEXT NOT NULL,
+              project_id TEXT NOT NULL,
+              worker_id TEXT NOT NULL,
+              status TEXT NOT NULL,
+              model TEXT NOT NULL,
+              files_json TEXT NOT NULL,
+              summary TEXT NOT NULL,
+              created_at TEXT NOT NULL,
+              reviewed_at TEXT,
+              applied_at TEXT,
+              apply_result_json TEXT,
+              claimed_by TEXT,
+              lease_expires_at TEXT,
+              FOREIGN KEY(task_id) REFERENCES tasks(task_id),
+              FOREIGN KEY(project_id) REFERENCES projects(project_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_engineering_changes_status ON engineering_change_sets(status, created_at);
             CREATE TABLE IF NOT EXISTS ai_execution_lock (
               lock_id INTEGER PRIMARY KEY CHECK(lock_id = 1),
               owner_id TEXT,

@@ -250,6 +250,95 @@ class Worker:
         response.raise_for_status()
         return {"task_id": task["task_id"], "status": status, "result": result}
 
+    def apply_approved_change_once(self):
+        """Apply an explicitly approved, create-new-files-only proposal; never runs commands."""
+        response = self.session.get(
+            f"{self.server_url}/api/v1/workers/{self.worker_id}/engineering-changes/next", timeout=10
+        )
+        response.raise_for_status()
+        change = response.json().get("change")
+        if change is None:
+            return None
+        change_id = change["change_set_id"]
+        created = []
+        try:
+            workspace = self.allowed_workspace(change["workspace"])
+            files = change.get("files") or []
+            if not files or len(files) > 8:
+                raise ValueError("Invalid approved change file count")
+            total = 0
+            validated = []
+            for item in files:
+                rel = item.get("path", "").replace("\\", "/")
+                parts = rel.split("/")
+                suffix = Path(rel).suffix.lower()
+                allowed_suffixes = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".py",
+                                    ".txt", ".md", ".json", ".yaml", ".yml", ".toml", ".cmake", ".xml",
+                                    ".qml", ".ui", ".js", ".ts", ".css", ".html", ".rs", ".go", ".java",
+                                    ".kt", ".cs", ".sql", ".ini", ".cfg"}
+                blocked_names = {".env", ".env.local", "id_rsa", "id_ed25519", "credentials.json", "secrets.json"}
+                if (not rel or rel.startswith("/") or any(x in ("", ".", "..") for x in parts)
+                        or any(x.lower() in (".git", ".venv", "__pycache__", "node_modules") for x in parts)
+                        or any(x.lower() in blocked_names or x.lower().startswith(".env.") for x in parts)
+                        or (suffix not in allowed_suffixes and parts[-1] not in {"Makefile", "CMakeLists.txt"})):
+                    raise ValueError(f"Unsafe relative path: {rel!r}")
+                content = item.get("content")
+                if not isinstance(content, str) or not content:
+                    raise ValueError(f"Invalid file content for {rel}")
+                data = content.encode("utf-8")
+                total += len(data)
+                if len(data) > 131072 or total > 524288:
+                    raise ValueError("Approved proposal exceeds file/total size limits")
+                target = workspace.joinpath(*parts)
+                # Walk one directory at a time: never mkdir through a pre-existing symlink.
+                current = workspace
+                for part in parts[:-1]:
+                    current = current / part
+                    if current.is_symlink():
+                        raise ValueError(f"Symlink directory is not allowed: {rel}")
+                    if current.exists() and not current.is_dir():
+                        raise ValueError(f"Parent path is not a directory: {rel}")
+                    if not current.exists():
+                        current.mkdir()
+                parent = target.parent
+                if target.is_symlink() or target.exists():
+                    raise FileExistsError(f"Target already exists; overwrite is not permitted: {rel}")
+                if not parent.resolve().is_relative_to(workspace):
+                    raise ValueError(f"Target escapes workspace: {rel}")
+                validated.append((target, data, rel))
+            for target, data, rel in validated:
+                fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+                try:
+                    with os.fdopen(fd, "wb") as stream:
+                        stream.write(data)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                except Exception:
+                    try:
+                        target.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    raise
+                created.append(str(target.relative_to(workspace)))
+            result = {"created_files": created, "workspace": str(workspace), "commands_executed": False}
+            status = "applied"
+        except Exception as exc:
+            # Roll back only files created by this proposal.
+            for relative in reversed(created):
+                try:
+                    (workspace / relative).unlink(missing_ok=True)
+                except (OSError, UnboundLocalError):
+                    pass
+            result = {"error": str(exc), "created_files_rolled_back": created, "commands_executed": False}
+            status = "failed"
+        response = self.session.post(
+            f"{self.server_url}/api/v1/workers/{self.worker_id}/engineering-changes/result",
+            json={"change_set_id": change_id, "worker_id": self.worker_id, "status": status, "result": result},
+            timeout=15,
+        )
+        response.raise_for_status()
+        return {"change_set_id": change_id, "status": status, "result": result}
+
     def run_forever(self, poll_seconds=3, heartbeat_seconds=15, registration_seconds=60):
         self.validate_config()
         print(f"Agent_Eva worker {self.worker_id} connecting to {self.server_url}")
@@ -267,6 +356,9 @@ class Worker:
                 if current - last_heartbeat >= heartbeat_seconds:
                     self.heartbeat()
                     last_heartbeat = current
+                change_outcome = self.apply_approved_change_once()
+                if change_outcome:
+                    print(change_outcome)
                 outcome = self.poll_once()
                 if outcome:
                     print(outcome)

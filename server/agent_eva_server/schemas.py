@@ -65,3 +65,18 @@ class AIGenerateRequest(BaseModel):
     prompt: str = Field(min_length=1, max_length=20000)
     model: str | None = Field(default=None, min_length=1, max_length=200)
     system: str | None = Field(default=None, max_length=4000)
+
+
+class EngineeringChangeGenerate(BaseModel):
+    model: str | None = Field(default=None, min_length=1, max_length=200)
+
+
+class EngineeringChangeDecision(BaseModel):
+    comment: str | None = Field(default=None, max_length=2000)
+
+
+class EngineeringChangeResult(BaseModel):
+    change_set_id: str = Field(min_length=1, max_length=100)
+    worker_id: str = Field(min_length=1, max_length=100)
+    status: str = Field(pattern="^(applied|failed)$")
+    result: dict[str, Any] = Field(default_factory=dict)

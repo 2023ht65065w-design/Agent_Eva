@@ -600,3 +600,69 @@ def test_dashboard_exposes_engineering_task_approval_workflow(monkeypatch, tmp_p
     assert "/api/v1/engineering-tasks" in page
     assert "Click Cancel to abort this decision" in page
     assert "if(comment===null)return;" in page
+
+
+def test_m43_generation_review_and_worker_apply_flow(monkeypatch, tmp_path):
+    c, main, database = setup_client(monkeypatch, tmp_path)
+    register(c)
+    create_project(c)
+    task = c.post('/api/v1/engineering-tasks', headers=hdr(), json={
+        'project_id': 'demo', 'title': 'Add queue header',
+        'description': 'Generate a reusable bounded queue header.',
+        'requirements': ['Use C++17'], 'acceptance_criteria': ['Header contains a queue class']
+    }).json()
+    task_id = task['task_id']
+    assert c.post(f'/api/v1/engineering-tasks/{task_id}/generate', headers=hdr(), json={}).status_code == 409
+    assert c.post(f'/api/v1/engineering-tasks/{task_id}/approve', headers=hdr(), json={}).status_code == 200
+
+    monkeypatch.setattr(main.ai_runtime, 'runtime_status', lambda: {
+        'available': True, 'models': [{'name': 'qwen3-coder:30b'}]
+    })
+    monkeypatch.setattr(main.ai_runtime, 'configured_model', lambda: 'qwen3-coder:30b')
+    monkeypatch.setattr(main.ai_runtime, 'acquire_global_inference_lease', lambda: ('owner', 7))
+    monkeypatch.setattr(main.ai_runtime, 'release_global_inference_lease', lambda owner: None)
+    monkeypatch.setattr(main.ai_runtime, 'generate', lambda *args: {
+        'response': json.dumps({'summary': 'Add a queue header', 'files': [
+            {'path': 'include/bounded_queue.hpp', 'content': '#pragma once\nclass BoundedQueue {};'}
+        ]})
+    })
+    generated = c.post(f'/api/v1/engineering-tasks/{task_id}/generate', headers=hdr(), json={})
+    assert generated.status_code == 200, generated.text
+    change_id = generated.json()['change_set_id']
+    assert generated.json()['status'] == 'pending_review'
+    detail = c.get(f'/api/v1/engineering-changes/{change_id}', headers=hdr()).json()
+    assert detail['files'][0]['path'] == 'include/bounded_queue.hpp'
+    assert c.get(f'/api/v1/workers/hp-local/engineering-changes/next', headers=hdr()).json()['change'] is None
+
+    approved = c.post(f'/api/v1/engineering-changes/{change_id}/approve', headers=hdr(), json={})
+    assert approved.status_code == 200
+    claimed = c.get('/api/v1/workers/hp-local/engineering-changes/next', headers=hdr()).json()['change']
+    assert claimed['change_set_id'] == change_id
+    result = c.post('/api/v1/workers/hp-local/engineering-changes/result', headers=hdr(), json={
+        'change_set_id': change_id, 'worker_id': 'hp-local', 'status': 'applied',
+        'result': {'created_files': ['include/bounded_queue.hpp'], 'commands_executed': False}
+    })
+    assert result.status_code == 200
+    assert result.json()['status'] == 'applied'
+    events = c.get(f'/api/v1/tasks/{task_id}/events', headers=hdr()).json()
+    assert 'code_proposal_generated' in [e['event_type'] for e in events]
+    assert 'code_proposal_approved' in [e['event_type'] for e in events]
+    assert 'code_changes_applied' in [e['event_type'] for e in events]
+
+
+def test_m43_rejects_unsafe_or_oversized_generated_paths(monkeypatch, tmp_path):
+    _, main, _ = setup_client(monkeypatch, tmp_path)
+    from fastapi import HTTPException
+    for path in ('../escape.cpp', '/tmp/escape.cpp', '.git/config', 'C:/outside.cpp'):
+        try:
+            main._validate_generated_files([{'path': path, 'content': 'x'}])
+        except HTTPException as exc:
+            assert exc.status_code == 502
+        else:
+            raise AssertionError(f'Unsafe path accepted: {path}')
+    try:
+        main._validate_generated_files([{'path': 'large.cpp', 'content': 'x' * (128 * 1024 + 1)}])
+    except HTTPException as exc:
+        assert exc.status_code == 502
+    else:
+        raise AssertionError('Oversized file accepted')

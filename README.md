@@ -1,13 +1,13 @@
-# Agent_Eva — M4.2 Engineering Task Approval
+# Agent_Eva — M4.3 Controlled AI Code Proposals
 
 **Architecture:** local-first distributed engineering platform  
 **Control plane:** HP Ubuntu laptop  
 **Workers:** HP Ubuntu local worker and Alienware Windows/Ubuntu worker  
 **Dashboard:** browser on HP, Alienware or iPad over the trusted private LAN
 
-M4.2 adds engineering task proposals and approval/rejection with an audit trail. Approved engineering tasks are not yet dispatched for source editing or execution. The release retains the existing project/workspace management, worker registration, local Ollama runtime and VS Code integration while preserving the frozen HP-control-plane / worker-initiated architecture.
+M4.3 adds local Ollama code-proposal generation for M4.2-approved engineering tasks, dashboard review, a second explicit approval and constrained worker-side creation of new files. The release retains the existing project/workspace management, worker registration, local Ollama runtime and VS Code integration while preserving the frozen HP-control-plane / worker-initiated architecture.
 
-> **Safety boundary remains unchanged:** workers execute only the built-in `ping` task. No arbitrary shell execution, source editing, build/test execution or deployment is enabled in this release. Workspace path validation is a guardrail, not a security sandbox.
+> **M4.3 safety boundary:** generated proposals are never written during generation. A separate explicit approval is required before a worker creates new files inside its registered workspace. Existing files cannot be overwritten. No shell commands, builds, tests, deployments or cloud inference are enabled. Workspace path validation is a guardrail, not a security sandbox.
 
 ## 1. HP Ubuntu — first-time setup
 
@@ -226,3 +226,14 @@ Authenticated endpoints:
 The database contains one global inference lease shared by all callers. Concurrent inference requests are rejected with HTTP 409 while the permit is held. Expired leases can be recovered after a server crash. This is the sequential inference foundation; it does not yet create Manager/Developer/Tester agents or autonomous coding workflows.
 
 M3 deliberately does not enable source modification, arbitrary command execution, build/test execution, tool calling, RAG or multi-agent orchestration. Model installation and hardware benchmarking are deployment steps and must be validated on HP and Alienware separately.
+
+
+## 12. M4.3 controlled AI code proposals
+
+1. Submit an engineering task and approve it using the M4.2 workflow.
+2. In Recent tasks, select **Generate code proposal** on the approved task. The HP server uses the configured local Ollama model and the existing global single-inference lease.
+3. Review the proposal in the **AI-generated code proposals** panel. Generation does not write to the workspace.
+4. Select **Approve & apply** only after reviewing the generated paths and content. The assigned worker creates new files on its next polling cycle.
+5. Use **Review** to inspect generated contents and the status to confirm application.
+
+M4.3 currently supports new-file creation only (maximum 8 files, 128 KiB per file and 512 KiB total). Existing files are never overwritten. No command, build, test or deployment is run. Existing-file edits and hash-guarded patching are explicitly deferred. See `docs/M4_3_ACCEPTANCE.md`.
