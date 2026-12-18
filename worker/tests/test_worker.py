@@ -131,3 +131,46 @@ def test_heartbeat_validates_mapped_workspace_paths(tmp_path):
     worker.heartbeat()
     assert worker._workspace_validation["demo"]["exists"] is True
     assert worker._workspace_validation["demo"]["accessible"] is True
+
+
+def test_m43_worker_applies_only_new_files_and_never_overwrites(tmp_path):
+    from agent_eva_worker.agent import Worker
+
+    class Response:
+        def __init__(self, body=None): self.body = body or {}
+        def raise_for_status(self): pass
+        def json(self): return self.body
+
+    class Session:
+        def __init__(self):
+            self.posts = []
+            self.headers = {}
+        def get(self, *args, **kwargs):
+            return Response({'change': {
+                'change_set_id': 'change-1', 'workspace': str(tmp_path),
+                'files': [{'path': 'src/generated.cpp', 'content': 'int generated() { return 1; }'}]
+            }})
+        def post(self, *args, **kwargs):
+            self.posts.append(kwargs.get('json'))
+            return Response()
+
+    session = Session()
+    worker = Worker(server_url='http://localhost', token='secret', worker_id='w1',
+                    roots=[str(tmp_path)], session=session)
+    result = worker.apply_approved_change_once()
+    assert result['status'] == 'applied'
+    target = tmp_path / 'src/generated.cpp'
+    assert target.read_text() == 'int generated() { return 1; }'
+    assert session.posts[0]['result']['commands_executed'] is False
+
+    class ExistingSession(Session):
+        def get(self, *args, **kwargs):
+            return Response({'change': {
+                'change_set_id': 'change-2', 'workspace': str(tmp_path),
+                'files': [{'path': 'src/generated.cpp', 'content': 'overwrite'}]
+            }})
+    existing = Worker(server_url='http://localhost', token='secret', worker_id='w1',
+                      roots=[str(tmp_path)], session=ExistingSession())
+    failed = existing.apply_approved_change_once()
+    assert failed['status'] == 'failed'
+    assert target.read_text() == 'int generated() { return 1; }'

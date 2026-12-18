@@ -32,6 +32,18 @@ class TaskCreate(BaseModel):
     requires_nvidia: bool = False
 
 
+class EngineeringTaskCreate(BaseModel):
+    project_id: str = Field(min_length=1, max_length=100)
+    title: str = Field(min_length=3, max_length=200)
+    description: str = Field(min_length=10, max_length=10000)
+    requirements: list[str] = Field(min_length=1, max_length=30)
+    acceptance_criteria: list[str] = Field(min_length=1, max_length=30)
+
+
+class TaskApprovalDecision(BaseModel):
+    comment: str | None = Field(default=None, max_length=2000)
+
+
 class TaskResult(BaseModel):
     task_id: str = Field(min_length=1, max_length=100)
     worker_id: str = Field(min_length=1, max_length=100)
@@ -53,3 +65,18 @@ class AIGenerateRequest(BaseModel):
     prompt: str = Field(min_length=1, max_length=20000)
     model: str | None = Field(default=None, min_length=1, max_length=200)
     system: str | None = Field(default=None, max_length=4000)
+
+
+class EngineeringChangeGenerate(BaseModel):
+    model: str | None = Field(default=None, min_length=1, max_length=200)
+
+
+class EngineeringChangeDecision(BaseModel):
+    comment: str | None = Field(default=None, max_length=2000)
+
+
+class EngineeringChangeResult(BaseModel):
+    change_set_id: str = Field(min_length=1, max_length=100)
+    worker_id: str = Field(min_length=1, max_length=100)
+    status: str = Field(pattern="^(applied|failed)$")
+    result: dict[str, Any] = Field(default_factory=dict)

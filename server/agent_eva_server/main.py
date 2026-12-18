@@ -1,5 +1,8 @@
 import json
 import secrets
+import hashlib
+import re
+from pathlib import Path
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
@@ -9,10 +12,10 @@ from fastapi.responses import HTMLResponse
 
 from .config import SHARED_TOKEN
 from .database import connect, init_db
-from .schemas import AIGenerateRequest, ProjectCreate, ProjectUpdate, WorkspaceMapping, TaskCreate, TaskResult, WorkerHeartbeat, WorkerRegister
+from .schemas import AIGenerateRequest, EngineeringTaskCreate, EngineeringChangeGenerate, EngineeringChangeDecision, EngineeringChangeResult, TaskApprovalDecision, ProjectCreate, ProjectUpdate, WorkspaceMapping, TaskCreate, TaskResult, WorkerHeartbeat, WorkerRegister
 from . import ai_runtime
 
-APP_VERSION = "0.7.0"
+APP_VERSION = "0.8.0"
 TASK_LEASE_SECONDS = 60
 WORKER_ONLINE_SECONDS = 45
 
@@ -99,9 +102,11 @@ def serialize_task(row):
     item = dict(row)
     raw = item.pop("result_json", None)
     item["result"] = json.loads(raw) if raw else None
-    item["worker_id"] = item.get("assigned_worker_id") or item.get("worker_id")
+    item["worker_id"] = (item.get("assigned_worker_id") if item.get("task_type") == "engineering"
+                         else item.get("assigned_worker_id") or item.get("worker_id"))
     requirements = item.pop("requirements_json", "{}")
     item["requirements"] = json.loads(requirements or "{}")
+    item["acceptance_criteria"] = json.loads(item.pop("acceptance_criteria_json", "[]") or "[]")
     return item
 
 
@@ -115,6 +120,14 @@ def dashboard():
     from pathlib import Path
     page = Path(__file__).with_name("dashboard.html")
     return page.read_text(encoding="utf-8")
+
+
+@app.get("/favicon.svg", include_in_schema=False)
+def favicon():
+    from fastapi.responses import Response
+    from pathlib import Path
+    icon = Path(__file__).with_name("favicon.svg")
+    return Response(icon.read_text(encoding="utf-8"), media_type="image/svg+xml")
 
 
 @app.get("/api/v1/ai/runtime/status")
@@ -161,6 +174,228 @@ def ai_generate(body: AIGenerateRequest, authorization: str | None = Header(defa
         }
     finally:
         ai_runtime.release_global_inference_lease(owner)
+
+
+MAX_CHANGE_FILES = 8
+MAX_FILE_BYTES = 128 * 1024
+MAX_CHANGESET_BYTES = 512 * 1024
+
+
+def _validate_generated_files(raw_files):
+    if not isinstance(raw_files, list) or not raw_files or len(raw_files) > MAX_CHANGE_FILES:
+        raise HTTPException(502, f"Model must return between 1 and {MAX_CHANGE_FILES} files")
+    cleaned, total = [], 0
+    for item in raw_files:
+        if not isinstance(item, dict) or not isinstance(item.get("path"), str) or not isinstance(item.get("content"), str):
+            raise HTTPException(502, "Each generated file must contain string path and content fields")
+        rel = item["path"].replace("\\", "/").strip()
+        parts = rel.split("/")
+        blocked_names = {".env", ".env.local", "id_rsa", "id_ed25519", "credentials.json", "secrets.json"}
+        blocked_parts = {".git", ".venv", "__pycache__", "node_modules"}
+        suffix = Path(rel).suffix.lower()
+        allowed_suffixes = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".py",
+                            ".txt", ".md", ".json", ".yaml", ".yml", ".toml", ".cmake", ".xml",
+                            ".qml", ".ui", ".js", ".ts", ".css", ".html", ".rs", ".go", ".java",
+                            ".kt", ".cs", ".sql", ".ini", ".cfg"}
+        if (not rel or rel.startswith("/") or re.match(r"^[A-Za-z]:", rel)
+                or any(part in ("", ".", "..") for part in parts)
+                or any(part.lower() in blocked_parts for part in parts)
+                or any(part.lower() in blocked_names or part.lower().startswith(".env.") for part in parts)
+                or (suffix not in allowed_suffixes and parts[-1] not in {"Makefile", "CMakeLists.txt"})):
+            raise HTTPException(502, f"Unsafe generated file path: {rel!r}")
+        content = item["content"]
+        size = len(content.encode("utf-8"))
+        if size == 0 or size > MAX_FILE_BYTES:
+            raise HTTPException(502, f"Generated file {rel} is empty or exceeds {MAX_FILE_BYTES} bytes")
+        total += size
+        if total > MAX_CHANGESET_BYTES:
+            raise HTTPException(502, "Generated changes exceed the total size limit")
+        if any(existing["path"] == rel for existing in cleaned):
+            raise HTTPException(502, f"Duplicate generated path: {rel}")
+        cleaned.append({"path": rel, "content": content, "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest()})
+    return cleaned
+
+
+@app.post("/api/v1/engineering-tasks/{task_id}/generate")
+def generate_engineering_changes(task_id: str, body: EngineeringChangeGenerate,
+                                 authorization: str | None = Header(default=None)):
+    """Generate a bounded source-file proposal; this never writes to a project workspace."""
+    authenticate(authorization)
+    with connect() as db:
+        row = db.execute("""SELECT t.*,p.name project_name,p.worker_id project_worker_id,
+                         p.worker_workspaces_json,p.workspace FROM tasks t JOIN projects p USING(project_id)
+                         WHERE t.task_id=?""", (task_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "Engineering task not found")
+        if row["task_type"] != "engineering" or row["status"] != "approved":
+            raise HTTPException(409, "Only approved engineering proposals can generate code")
+        worker_id = row["assigned_worker_id"] or row["project_worker_id"]
+        mapping = json.loads(row["worker_workspaces_json"] or "{}")
+        if worker_id not in mapping:
+            raise HTTPException(409, "Project has no workspace mapping for its selected worker")
+        worker = db.execute("SELECT metadata_json FROM workers WHERE worker_id=?", (worker_id,)).fetchone()
+        if worker is None:
+            raise HTTPException(409, "Selected project worker is not registered")
+        task = dict(row)
+    status = ai_runtime.runtime_status()
+    if not status["available"]:
+        raise HTTPException(503, status["message"])
+    model = (body.model or ai_runtime.configured_model()).strip()
+    if not model:
+        raise HTTPException(400, "No local model selected")
+    if model not in {item["name"] for item in status["models"]}:
+        raise HTTPException(400, f"Model '{model}' is not installed in the local runtime")
+    requirements = json.loads(task["requirements_json"] or "{}")
+    criteria = json.loads(task["acceptance_criteria_json"] or "[]")
+    prompt = ("Return ONLY valid JSON with this exact shape: {\\\"summary\\\":string,\\\"files\\\":[{\\\"path\\\":relative_path,\\\"content\\\":complete_file_contents}]}. "
+              "Generate new files only; do not propose modifications to existing files. No markdown fences. "
+              "Paths must be relative to the project workspace. Do not include shell commands, scripts intended for execution, "
+              "secrets, binaries, symlinks, or paths containing .. . Limit to 8 files and 128 KiB per file.\n"
+              f"Project: {task['project_name']} ({task['project_id']})\nTitle: {task['title']}\n"
+              f"Description: {task['description']}\nRequirements: {json.dumps(requirements.get('items', []))}\n"
+              f"Acceptance criteria: {json.dumps(criteria)}\n"
+              "Produce maintainable source code and include comments only where useful.")
+    owner, fencing_token = ai_runtime.acquire_global_inference_lease()
+    if owner is None:
+        raise HTTPException(409, "Another Agent_Eva inference is active. Global sequential execution is enforced.")
+    try:
+        try:
+            generated = ai_runtime.generate(model, prompt, "You are Agent_Eva's code proposal generator. Return strict JSON only.")
+        except RuntimeError as exc:
+            raise HTTPException(502, str(exc)) from exc
+    finally:
+        ai_runtime.release_global_inference_lease(owner)
+    try:
+        payload = json.loads(generated.get("response", ""))
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise HTTPException(502, "Local model did not return valid JSON. No files were written.") from exc
+    files = _validate_generated_files(payload.get("files") if isinstance(payload, dict) else None)
+    summary = str(payload.get("summary", "Generated source proposal"))[:2000]
+    change_set_id = str(uuid4())
+    with connect() as db:
+        db.execute("""INSERT INTO engineering_change_sets
+            (change_set_id,task_id,project_id,worker_id,status,model,files_json,summary,created_at)
+            VALUES(?,?,?,?,?,?,?,?,?)""",
+            (change_set_id, task_id, task["project_id"], worker_id, "pending_review", model,
+             json.dumps(files), summary, now()))
+        record_event(db, task_id, "code_proposal_generated", "ollama", {
+            "change_set_id": change_set_id, "file_count": len(files), "model": model,
+            "fencing_token": fencing_token, "workspace_write": False})
+    return {"change_set_id": change_set_id, "task_id": task_id, "status": "pending_review",
+            "summary": summary, "files": [{"path": f["path"], "bytes": len(f["content"].encode()), "sha256": f["sha256"]} for f in files],
+            "workspace_write": False}
+
+
+@app.get("/api/v1/engineering-changes")
+def list_engineering_changes(authorization: str | None = Header(default=None)):
+    authenticate(authorization)
+    with connect() as db:
+        rows = db.execute("""SELECT c.*,t.title,p.name project_name FROM engineering_change_sets c
+                           JOIN tasks t USING(task_id) JOIN projects p USING(project_id)
+                           ORDER BY c.created_at DESC LIMIT 50""").fetchall()
+    return [{"change_set_id": r["change_set_id"], "task_id": r["task_id"], "title": r["title"],
+             "project_name": r["project_name"], "worker_id": r["worker_id"], "status": r["status"],
+             "model": r["model"], "summary": r["summary"], "created_at": r["created_at"],
+             "files": [{"path": f["path"], "bytes": len(f["content"].encode()), "sha256": f["sha256"]}
+                       for f in json.loads(r["files_json"]) ]} for r in rows]
+
+
+@app.get("/api/v1/engineering-changes/{change_set_id}")
+def get_engineering_change(change_set_id: str, authorization: str | None = Header(default=None)):
+    authenticate(authorization)
+    with connect() as db:
+        row = db.execute("SELECT * FROM engineering_change_sets WHERE change_set_id=?", (change_set_id,)).fetchone()
+    if row is None:
+        raise HTTPException(404, "Change proposal not found")
+    item = dict(row)
+    item["files"] = json.loads(item.pop("files_json"))
+    item["apply_result"] = json.loads(item.pop("apply_result_json") or "null")
+    return item
+
+
+@app.post("/api/v1/engineering-changes/{change_set_id}/approve")
+def approve_engineering_change(change_set_id: str, body: EngineeringChangeDecision,
+                               authorization: str | None = Header(default=None)):
+    authenticate(authorization)
+    with connect() as db:
+        row = db.execute("SELECT task_id,status FROM engineering_change_sets WHERE change_set_id=?", (change_set_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "Change proposal not found")
+        if row["status"] != "pending_review":
+            raise HTTPException(409, "Only proposals pending review can be approved")
+        db.execute("UPDATE engineering_change_sets SET status='approved_for_apply',reviewed_at=? WHERE change_set_id=?",
+                   (now(), change_set_id))
+        record_event(db, row["task_id"], "code_proposal_approved", "dashboard", {
+            "change_set_id": change_set_id, "comment": body.comment,
+            "apply_policy": "create_new_files_only"})
+    return {"change_set_id": change_set_id, "status": "approved_for_apply",
+            "message": "Approved for bounded creation of new files on the assigned worker; no commands/builds/tests are run."}
+
+
+@app.post("/api/v1/engineering-changes/{change_set_id}/reject")
+def reject_engineering_change(change_set_id: str, body: EngineeringChangeDecision,
+                              authorization: str | None = Header(default=None)):
+    authenticate(authorization)
+    with connect() as db:
+        row = db.execute("SELECT task_id,status FROM engineering_change_sets WHERE change_set_id=?", (change_set_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "Change proposal not found")
+        if row["status"] != "pending_review":
+            raise HTTPException(409, "Only proposals pending review can be rejected")
+        db.execute("UPDATE engineering_change_sets SET status='rejected',reviewed_at=? WHERE change_set_id=?", (now(), change_set_id))
+        record_event(db, row["task_id"], "code_proposal_rejected", "dashboard", {
+            "change_set_id": change_set_id, "comment": body.comment})
+    return {"change_set_id": change_set_id, "status": "rejected"}
+
+
+@app.get("/api/v1/workers/{worker_id}/engineering-changes/next")
+def next_engineering_change(worker_id: str, authorization: str | None = Header(default=None)):
+    authenticate(authorization)
+    expiry = (datetime.now(timezone.utc) + timedelta(seconds=120)).isoformat()
+    with connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        worker = db.execute("SELECT 1 FROM workers WHERE worker_id=?", (worker_id,)).fetchone()
+        if worker is None:
+            raise HTTPException(404, "Worker not registered")
+        expired = db.execute("""UPDATE engineering_change_sets SET status='approved_for_apply',claimed_by=NULL,lease_expires_at=NULL
+                                WHERE status='applying' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?""", (now(),)).rowcount
+        if expired:
+            rows = db.execute("SELECT task_id,change_set_id FROM engineering_change_sets WHERE status='approved_for_apply' AND claimed_by IS NULL").fetchall()
+            for item in rows:
+                record_event(db, item["task_id"], "code_proposal_apply_lease_recovered", "scheduler", {"change_set_id": item["change_set_id"]})
+        row = db.execute("""SELECT * FROM engineering_change_sets WHERE worker_id=? AND status='approved_for_apply'
+                           ORDER BY created_at LIMIT 1""", (worker_id,)).fetchone()
+        if row is None:
+            return {"change": None}
+        changed = db.execute("""UPDATE engineering_change_sets SET status='applying',claimed_by=?,lease_expires_at=?
+                               WHERE change_set_id=? AND status='approved_for_apply'""",
+                             (worker_id, expiry, row["change_set_id"])).rowcount
+        if changed != 1:
+            return {"change": None}
+        record_event(db, row["task_id"], "code_proposal_claimed", worker_id, {"change_set_id": row["change_set_id"]})
+        return {"change": {"change_set_id": row["change_set_id"], "project_id": row["project_id"],
+                "workspace": json.loads(db.execute("SELECT worker_workspaces_json FROM projects WHERE project_id=?", (row["project_id"],)).fetchone()[0] or "{}").get(worker_id),
+                "files": json.loads(row["files_json"])}}
+
+
+@app.post("/api/v1/workers/{worker_id}/engineering-changes/result")
+def engineering_change_result(worker_id: str, body: EngineeringChangeResult,
+                              authorization: str | None = Header(default=None)):
+    authenticate(authorization)
+    with connect() as db:
+        row = db.execute("SELECT task_id,status,claimed_by FROM engineering_change_sets WHERE change_set_id=?", (body.change_set_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "Change proposal not found")
+        if body.worker_id != worker_id:
+            raise HTTPException(403, "Worker identity does not match the result endpoint")
+        if row["status"] != "applying" or row["claimed_by"] != worker_id:
+            raise HTTPException(409, "Change proposal is not leased to this worker")
+        final_status = "applied" if body.status == "applied" else "apply_failed"
+        db.execute("UPDATE engineering_change_sets SET status=?,applied_at=?,apply_result_json=?,lease_expires_at=NULL WHERE change_set_id=?",
+                   (final_status, now(), json.dumps(body.result), body.change_set_id))
+        record_event(db, row["task_id"], "code_changes_" + body.status, worker_id,
+                     {"change_set_id": body.change_set_id, "result": body.result})
+    return {"change_set_id": body.change_set_id, "status": final_status}
 
 
 @app.post("/api/v1/workers/register")
@@ -419,6 +654,78 @@ def create_task(body: TaskCreate, authorization: str | None = Header(default=Non
             "assignment_mode": body.assignment_mode, "assigned_worker_id": assigned_worker}
 
 
+@app.post("/api/v1/engineering-tasks")
+def create_engineering_task(body: EngineeringTaskCreate, authorization: str | None = Header(default=None)):
+    """Create an approval-gated engineering task; this endpoint never queues worker execution."""
+    authenticate(authorization)
+    task_id = str(uuid4())
+    title = body.title.strip()
+    description = body.description.strip()
+    requirements = [item.strip() for item in body.requirements if item.strip()]
+    criteria = [item.strip() for item in body.acceptance_criteria if item.strip()]
+    if len(title) < 3 or len(description) < 10:
+        raise HTTPException(422, "Title must contain at least 3 characters and description at least 10")
+    if not requirements or not criteria:
+        raise HTTPException(422, "At least one non-empty requirement and acceptance criterion is required")
+    with connect() as db:
+        project = db.execute("SELECT status FROM projects WHERE project_id=?", (body.project_id,)).fetchone()
+        if project is None:
+            raise HTTPException(404, "Project not found")
+        if project["status"] != "active":
+            raise HTTPException(409, "Archived projects cannot receive new engineering tasks")
+        db.execute(
+            """INSERT INTO tasks(task_id,project_id,task_type,status,created_at,max_attempts,
+               assignment_mode,requirements_json,title,description,acceptance_criteria_json)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+            (task_id, body.project_id, "engineering", "pending_approval", now(), 1,
+             "manual", json.dumps({"items": requirements}), title, description, json.dumps(criteria)),
+        )
+        record_event(db, task_id, "submitted_for_approval", "dashboard", {
+            "title": body.title.strip(), "requirements_count": len(requirements),
+            "acceptance_criteria_count": len(criteria)})
+    return {"task_id": task_id, "task_type": "engineering", "status": "pending_approval",
+            "execution_enabled": False}
+
+
+@app.post("/api/v1/engineering-tasks/{task_id}/approve")
+def approve_engineering_task(task_id: str, body: TaskApprovalDecision,
+                             authorization: str | None = Header(default=None)):
+    authenticate(authorization)
+    with connect() as db:
+        row = db.execute("SELECT task_type,status FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "Task not found")
+        if row["task_type"] != "engineering":
+            raise HTTPException(409, "Only engineering tasks use this approval workflow")
+        if row["status"] != "pending_approval":
+            raise HTTPException(409, "Only tasks pending approval can be approved")
+        approved_at = now()
+        db.execute("UPDATE tasks SET status='approved',approved_by='dashboard',approved_at=?,approval_comment=? WHERE task_id=?",
+                   (approved_at, body.comment, task_id))
+        record_event(db, task_id, "approved", "dashboard", {"comment": body.comment,
+                      "execution_enabled": False})
+    return {"task_id": task_id, "status": "approved", "execution_enabled": False,
+            "message": "Approved for a future controlled execution milestone; not dispatched to workers."}
+
+
+@app.post("/api/v1/engineering-tasks/{task_id}/reject")
+def reject_engineering_task(task_id: str, body: TaskApprovalDecision,
+                            authorization: str | None = Header(default=None)):
+    authenticate(authorization)
+    with connect() as db:
+        row = db.execute("SELECT task_type,status FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "Task not found")
+        if row["task_type"] != "engineering":
+            raise HTTPException(409, "Only engineering tasks use this approval workflow")
+        if row["status"] != "pending_approval":
+            raise HTTPException(409, "Only tasks pending approval can be rejected")
+        db.execute("UPDATE tasks SET status='rejected',completed_at=?,approval_comment=? WHERE task_id=?",
+                   (now(), body.comment, task_id))
+        record_event(db, task_id, "rejected", "dashboard", {"comment": body.comment})
+    return {"task_id": task_id, "status": "rejected"}
+
+
 @app.get("/api/v1/workers/{worker_id}/tasks/next")
 def next_task(worker_id: str, authorization: str | None = Header(default=None)):
     authenticate(authorization)
@@ -591,7 +898,7 @@ def overview(authorization: str | None = Header(default=None)):
     workers_out = [serialize_worker(row) for row in worker_rows]
     projects_out = [serialize_project(row) for row in project_rows]
     tasks_out = [serialize_task(row) for row in task_rows]
-    statuses = ("queued", "running", "completed", "failed", "cancelled")
+    statuses = ("queued", "running", "completed", "failed", "cancelled", "pending_approval", "approved", "rejected")
     counts = {status: sum(1 for item in tasks_out if item["status"] == status) for status in statuses}
     return {
         "workers": workers_out,

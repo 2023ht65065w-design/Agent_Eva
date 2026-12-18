@@ -1,20 +1,20 @@
-# Agent_Eva — M1.3 Project & Workspace Management + M2 VS Code Extension
+# Agent_Eva — M4.3 Controlled AI Code Proposals
 
 **Architecture:** local-first distributed engineering platform  
 **Control plane:** HP Ubuntu laptop  
 **Workers:** HP Ubuntu local worker and Alienware Windows/Ubuntu worker  
 **Dashboard:** browser on HP, Alienware or iPad over the trusted private LAN
 
-M1.3 adds project lifecycle management, worker-specific workspace mapping management, worker-confirmed workspace validation, and safe project archival/deletion. M2 adds an independent VS Code extension that connects to the existing control plane, detects the opened project workspace, and displays project/worker/task status. It preserves M1.2 capability-aware worker scheduling and the frozen architecture. It preserves M1.1 reliability features and the frozen HP-control-plane / worker-initiated architecture.
+M4.3 adds local Ollama code-proposal generation for M4.2-approved engineering tasks, dashboard review, a second explicit approval and constrained worker-side creation of new files. The release retains the existing project/workspace management, worker registration, local Ollama runtime and VS Code integration while preserving the frozen HP-control-plane / worker-initiated architecture.
 
-> **Safety boundary remains unchanged:** workers execute only the built-in `ping` task. No arbitrary shell execution, source editing, build/test execution or deployment is enabled in this release. Workspace path validation is a guardrail, not a security sandbox.
+> **M4.3 safety boundary:** generated proposals are never written during generation. A separate explicit approval is required before a worker creates new files inside its registered workspace. Existing files cannot be overwritten. No shell commands, builds, tests, deployments or cloud inference are enabled. Workspace path validation is a guardrail, not a security sandbox.
 
 ## 1. HP Ubuntu — first-time setup
 
 Extract the package, open a terminal in the `Agent_Eva` folder, then run:
 
 ```bash
-chmod +x agent_eva.sh run_tests.sh check_health.sh start_server.sh start_hp_worker.sh
+chmod +x agent_eva.sh run_tests.sh check_health.sh start_server.sh start_hp_worker.sh start_alienware_worker.sh
 ./agent_eva.sh setup
 ./agent_eva.sh init
 ```
@@ -30,6 +30,8 @@ Open **Terminal 1** in the `Agent_Eva` folder:
 ```bash
 ./agent_eva.sh server
 ```
+
+The launcher starts the local Ollama service if its API is not already reachable, then starts the Agent_Eva server. It sets `AGENT_EVA_OLLAMA_URL` to `http://127.0.0.1:11434` and defaults `AGENT_EVA_MODEL` to `qwen3-coder:30b`. It does not download models automatically; if the selected model is missing, run `ollama pull qwen3-coder:30b` once on HP. If Ollama is already running as a system service, the launcher reuses it. If the launcher started Ollama itself, it stops that process when the server exits.
 
 The server listens on `0.0.0.0:8765` by default so trusted LAN devices can reach it. Keep the terminal open.
 
@@ -80,7 +82,14 @@ Set-ExecutionPolicy -Scope Process Bypass
 
 The launcher asks for the HP server LAN IP and the shared token (token input is hidden). It creates `C:\Users\<you>\Agent_Eva_Projects` and starts the Windows worker. It no longer embeds a fixed HP IP address in the script.
 
-For Alienware Ubuntu, copy the package, place the same token in `~/.config/agent_eva/shared_token` with file permissions `600`, then run `./worker/start_worker.sh` after setting `AGENT_EVA_SERVER_URL` to `http://HP_LAN_IP:8765` and the worker ID/name/workspace roots as required.
+For Alienware Ubuntu, copy the package and place the same HP token in `~/.config/agent_eva/shared_token` (set permissions with `chmod 600 ~/.config/agent_eva/shared_token`). Then run:
+
+```bash
+./agent_eva.sh setup
+./start_alienware_worker.sh
+```
+
+The launcher asks for the HP server LAN IP/hostname if `AGENT_EVA_SERVER_URL` is not set, and starts the worker with the `alienware-local` identity. It does not start Ollama on Alienware: the frozen architecture keeps Ollama/inference on the HP control plane. You can provide the server URL without a prompt, for example `AGENT_EVA_SERVER_URL=http://192.168.1.12:8765 ./start_alienware_worker.sh`.
 
 ## 5. One-command operations reference
 
@@ -90,14 +99,15 @@ Run these from the repository root on HP Ubuntu:
 |---|---|
 | `./agent_eva.sh setup` | Install/update both Python environments |
 | `./agent_eva.sh init` | Create token if missing and prepare workspace |
-| `./agent_eva.sh server` | Start control plane |
+| `./agent_eva.sh server` | Start/reuse HP Ollama and start the control plane |
 | `./agent_eva.sh hp-worker` | Start HP local worker |
+| `./agent_eva.sh alienware-worker` or `./start_alienware_worker.sh` | Start Alienware Ubuntu worker connected to HP |
 | `./agent_eva.sh build` | Build server/worker wheels and compile Python sources |
 | `./agent_eva.sh test` | Run server and worker tests |
 | `./agent_eva.sh health` | Check local server health |
 | `./agent_eva.sh token` | Print token for manual/QR transfer; keep private |
 
-Run server and HP worker in separate terminal windows. Stop either with `Ctrl+C`.
+Run the HP server and each worker in separate terminal windows. Stop a process with `Ctrl+C`. The server launcher owns the Ollama process only when it had to start it; an already-running system Ollama service is left untouched.
 
 ## 6. M1.2 capability-aware worker management
 
@@ -216,3 +226,14 @@ Authenticated endpoints:
 The database contains one global inference lease shared by all callers. Concurrent inference requests are rejected with HTTP 409 while the permit is held. Expired leases can be recovered after a server crash. This is the sequential inference foundation; it does not yet create Manager/Developer/Tester agents or autonomous coding workflows.
 
 M3 deliberately does not enable source modification, arbitrary command execution, build/test execution, tool calling, RAG or multi-agent orchestration. Model installation and hardware benchmarking are deployment steps and must be validated on HP and Alienware separately.
+
+
+## 12. M4.3 controlled AI code proposals
+
+1. Submit an engineering task and approve it using the M4.2 workflow.
+2. In Recent tasks, select **Generate code proposal** on the approved task. The HP server uses the configured local Ollama model and the existing global single-inference lease.
+3. Review the proposal in the **AI-generated code proposals** panel. Generation does not write to the workspace.
+4. Select **Approve & apply** only after reviewing the generated paths and content. The assigned worker creates new files on its next polling cycle.
+5. Use **Review** to inspect generated contents and the status to confirm application.
+
+M4.3 currently supports new-file creation only (maximum 8 files, 128 KiB per file and 512 KiB total). Existing files are never overwritten. No command, build, test or deployment is run. Existing-file edits and hash-guarded patching are explicitly deferred. See `docs/M4_3_ACCEPTANCE.md`.
