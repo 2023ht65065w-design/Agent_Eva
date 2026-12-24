@@ -1,9 +1,9 @@
-# Agent_Eva architecture baseline — M4.3
+# Agent_Eva architecture baseline — M4.4
 
 ## Node roles
 
-- **HP Ubuntu:** FastAPI control plane, SQLite database, browser dashboard and a separately running local worker.
-- **Alienware:** independently running worker on Windows 11 or Ubuntu; it initiates authenticated requests to the HP control plane.
+- **Alienware Ubuntu:** sole FastAPI control plane, SQLite database, browser dashboard, local Ollama inference runtime, global inference lock, and local development worker.
+- **HP Ubuntu:** currently inactive; after development it will join as an additional worker that initiates authenticated requests to Alienware.
 - **iPad:** browser dashboard client over the trusted private LAN.
 - **Future nodes:** may register as workers without changing the control-plane/worker communication model.
 
@@ -34,12 +34,12 @@ A worker lease expiry returns a task to `queued` while attempts remain; when the
 - Shared bearer token is an initial trusted-LAN prototype credential.
 - Workers initiate outbound requests; the server does not remote-shell into workers.
 - Workspace validation is a guardrail, not a sandbox.
-- Only the built-in `ping` task is supported. No arbitrary shell commands, source writes, builds, tests or deployments.
+- M4.3 source creation is limited to approved new files. M4.4 adds only the fixed-policy C++17 build/run flow described below; arbitrary shell commands, arbitrary arguments, scripts and deployments remain prohibited.
 - Do not expose the server to the public internet or configure router port forwarding.
 
 ## Runtime operations
 
-The repository-root `agent_eva.sh` is the Ubuntu command center for setup, token initialization, server start, HP worker start, tests and health checks. The Windows worker launcher prompts for the HP LAN IP and shared token at startup.
+The repository-root `agent_eva.sh` is the Ubuntu command center. Alienware runs the server and local worker using localhost; the future HP worker connects to Alienware over the trusted LAN.
 
 
 ## M1.2 worker capability and scheduling extensions
@@ -86,18 +86,18 @@ M1.2 does not introduce AI agent roles or inference. The strict policy is record
 - Workspace file browsing is local to VS Code. File contents are not uploaded to the server.
 - The only task submission exposed in M2 is the existing explicitly confirmed built-in `ping` task.
 - No source writes, arbitrary commands, build/test execution, deployment or model inference are enabled.
-- The extension is a presentation/control client; workers still initiate all worker communications and the HP server remains the control plane.
+- The extension is a presentation/control client; workers still initiate all worker communications and the Alienware server remains the control plane.
 - The strict global single-active-AI-agent policy remains mandatory for future agent runtime implementation; M2 does not introduce AI agents or inference.
 
 
 ## M3 local AI runtime extension
 
-- The HP FastAPI control plane exposes an authenticated adapter to an Ollama-compatible local/private-LAN inference runtime.
+- The Alienware FastAPI control plane exposes an authenticated adapter to an Ollama-compatible local/private-LAN inference runtime.
 - Runtime selection is configured by `AGENT_EVA_OLLAMA_URL` and `AGENT_EVA_MODEL`; no cloud provider or cloud fallback is present.
 - Runtime status reports endpoint reachability and installed model names. The dashboard displays availability and the execution policy.
 - All inference requests acquire one SQLite-coordinated global execution lease. The singleton lease is platform-wide, not per worker. Concurrent inference is rejected; expired leases can be reclaimed after a crash.
 - The M3 adapter accepts prompt/system text only. It does not provide tools, filesystem access, shell execution, source editing or agent orchestration.
-- Hardware placement (HP CPU vs Alienware NVIDIA GPU) remains a measured deployment decision. The runtime endpoint can be local to HP or hosted on a trusted private-LAN node.
+- AI inference is hosted only on Alienware. HP is reserved as an additional worker and does not host the control plane or inference runtime.
 
 
 ## M4.2 engineering task lifecycle and approval
@@ -110,9 +110,26 @@ M1.2 does not introduce AI agent roles or inference. The strict policy is record
 
 ## M4.3 controlled AI code proposals
 
-- Only M4.2-approved engineering tasks can request code generation. The HP control plane sends bounded task context to the configured local Ollama model under the existing global SQLite inference lease.
+- Only M4.2-approved engineering tasks can request code generation. The Alienware control plane sends bounded task context to the configured local Ollama model under the existing global SQLite inference lease.
 - The model has no tools or filesystem access. It returns a strict JSON proposal; the server validates and persists it without writing to a project workspace.
 - A separate dashboard review and approval is required before applying generated changes.
 - Approved changes are delivered through a worker-initiated authenticated poll. The worker can create new text files only beneath its configured workspace roots; existing files are never overwritten.
 - Generated paths, file count and payload size are bounded. Symlink traversal and parent-directory escapes are rejected.
-- M4.3 does not add shell execution, build/test execution, deployment, existing-file modification or cloud inference. The HP/Alienware/iPad role split and one-global-inference policy remain unchanged.
+- M4.3 does not add shell execution, build/test execution, deployment, existing-file modification or cloud inference. Alienware is the control plane and sole inference host; HP is reserved as a future additional worker. The one-global-inference policy remains unchanged.
+
+
+## M4.4 controlled C++ build and sandboxed execution
+
+- Only a successfully applied M4.3 change set can create an execution request.
+- Creating a request does not execute anything. A separate authenticated dashboard approval is required.
+- The server binds the request to the assigned worker, the mapped workspace, one C++ source path already present in the approved change set, and the SHA-256 of the approved proposal content.
+- Worker polling is worker-initiated and authenticated. Requests are leased to the assigned online worker; results are accepted only from the worker holding the lease.
+- The worker revalidates workspace containment, rejects symlinked or missing sources, and verifies the source SHA-256 before building.
+- Build policy is fixed: `g++ -std=c++17 -Wall -Wextra -Wpedantic -O2`; no user-supplied compiler flags, shell, build scripts, CMake, Make, or arbitrary command execution.
+- The compiler itself runs inside bubblewrap with network disabled, a read-only host filesystem and only its temporary output directory writable. Build output is written outside the project workspace. Build timeout is 60 seconds.
+- Execution is Linux-only and fail-closed: `bubblewrap` is mandatory. The program runs with network namespace isolation, a read-only host filesystem, a private `/tmp`, no stdin, no user-provided arguments, and a 10-second timeout. If bubblewrap is missing or cannot establish the sandbox, execution fails without falling back to unsandboxed execution.
+- Stdout/stderr are bounded to 32 KiB each. The dashboard displays the request state and captured build/run result.
+- The execution API and database do not provide arbitrary shell/command fields. Only the fixed C++ build/run operation is supported.
+- M4.4 is not a general-purpose security sandbox or deployment system. Bubblewrap reduces filesystem/network access, but does not replace OS-level isolation, resource quotas, or a dedicated unprivileged execution account. Treat generated code as untrusted.
+- All execution decisions, worker claims and results are recorded as task audit events.
+- Alienware remains the only AI inference host. HP is a future worker only. Global inference concurrency remains exactly one.

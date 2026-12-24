@@ -12,10 +12,10 @@ from fastapi.responses import HTMLResponse
 
 from .config import SHARED_TOKEN
 from .database import connect, init_db
-from .schemas import AIGenerateRequest, EngineeringTaskCreate, EngineeringChangeGenerate, EngineeringChangeDecision, EngineeringChangeResult, TaskApprovalDecision, ProjectCreate, ProjectUpdate, WorkspaceMapping, TaskCreate, TaskResult, WorkerHeartbeat, WorkerRegister
+from .schemas import AIGenerateRequest, EngineeringTaskCreate, EngineeringChangeGenerate, EngineeringChangeDecision, EngineeringChangeResult, EngineeringExecutionCreate, EngineeringExecutionDecision, EngineeringExecutionResult, TaskApprovalDecision, ProjectCreate, ProjectUpdate, WorkspaceMapping, TaskCreate, TaskResult, WorkerHeartbeat, WorkerRegister
 from . import ai_runtime
 
-APP_VERSION = "0.8.0"
+APP_VERSION = "0.9.0"
 TASK_LEASE_SECONDS = 60
 WORKER_ONLINE_SECONDS = 45
 
@@ -911,3 +911,138 @@ def overview(authorization: str | None = Header(default=None)):
             "tasks": counts,
         },
     }
+
+
+# M4.4 — separately approved, fixed-policy C++ build and execution.
+@app.post("/api/v1/engineering-changes/{change_set_id}/executions")
+def create_engineering_execution(change_set_id: str, body: EngineeringExecutionCreate,
+                                 authorization: str | None = Header(default=None)):
+    authenticate(authorization)
+    rel = body.source_path.replace("\\", "/")
+    parts = rel.split("/")
+    if (rel.startswith("/") or any(part in ("", ".", "..") for part in parts)
+            or len(parts) > 8 or Path(rel).suffix.lower() not in {".cpp", ".cc", ".cxx"}):
+        raise HTTPException(422, "Source must be a safe relative C++ source path")
+    with connect() as db:
+        change = db.execute("SELECT * FROM engineering_change_sets WHERE change_set_id=?", (change_set_id,)).fetchone()
+        if change is None:
+            raise HTTPException(404, "Code proposal not found")
+        if change["status"] != "applied":
+            raise HTTPException(409, "Only successfully applied proposals can be built")
+        files = json.loads(change["files_json"])
+        source = next((item for item in files if item.get("path") == rel), None)
+        if source is None:
+            raise HTTPException(422, "Source file must be one of the files in the approved proposal")
+        if Path(rel).suffix.lower() not in {".cpp", ".cc", ".cxx"}:
+            raise HTTPException(422, "M4.4 currently supports C++ source files only")
+        digest = hashlib.sha256(source["content"].encode("utf-8")).hexdigest()
+        execution_id = str(uuid4())
+        db.execute("""INSERT INTO engineering_executions
+          (execution_id,change_set_id,task_id,project_id,worker_id,source_path,expected_sha256,status,created_at)
+          VALUES(?,?,?,?,?,?,?,'pending_approval',?)""",
+          (execution_id, change_set_id, change["task_id"], change["project_id"], change["worker_id"],
+           rel, digest, now()))
+        record_event(db, change["task_id"], "build_execution_submitted_for_approval", "dashboard",
+                     {"execution_id": execution_id, "change_set_id": change_set_id, "source_path": rel})
+    return {"execution_id": execution_id, "status": "pending_approval",
+            "message": "Build and run require a separate explicit approval."}
+
+
+@app.get("/api/v1/engineering-executions")
+def list_engineering_executions(authorization: str | None = Header(default=None)):
+    authenticate(authorization)
+    with connect() as db:
+        rows = db.execute("""SELECT e.*,p.name project_name FROM engineering_executions e
+          JOIN projects p ON p.project_id=e.project_id ORDER BY e.created_at DESC LIMIT 100""").fetchall()
+    result = []
+    for row in rows:
+        item = dict(row)
+        item["result"] = json.loads(item.pop("result_json") or "null")
+        result.append(item)
+    return result
+
+
+@app.post("/api/v1/engineering-executions/{execution_id}/approve")
+def approve_engineering_execution(execution_id: str, body: EngineeringExecutionDecision,
+                                  authorization: str | None = Header(default=None)):
+    authenticate(authorization)
+    with connect() as db:
+        row = db.execute("SELECT task_id,status FROM engineering_executions WHERE execution_id=?", (execution_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "Execution request not found")
+        if row["status"] != "pending_approval":
+            raise HTTPException(409, "Only pending execution requests can be approved")
+        db.execute("UPDATE engineering_executions SET status='approved',approved_at=? WHERE execution_id=?",
+                   (now(), execution_id))
+        record_event(db, row["task_id"], "build_execution_approved", "dashboard",
+                     {"execution_id": execution_id, "comment": body.comment})
+    return {"execution_id": execution_id, "status": "approved"}
+
+
+@app.post("/api/v1/engineering-executions/{execution_id}/reject")
+def reject_engineering_execution(execution_id: str, body: EngineeringExecutionDecision,
+                                 authorization: str | None = Header(default=None)):
+    authenticate(authorization)
+    with connect() as db:
+        row = db.execute("SELECT task_id,status FROM engineering_executions WHERE execution_id=?", (execution_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "Execution request not found")
+        if row["status"] != "pending_approval":
+            raise HTTPException(409, "Only pending execution requests can be rejected")
+        db.execute("UPDATE engineering_executions SET status='rejected',completed_at=?,result_json=? WHERE execution_id=?",
+                   (now(), json.dumps({"comment": body.comment}), execution_id))
+        record_event(db, row["task_id"], "build_execution_rejected", "dashboard",
+                     {"execution_id": execution_id, "comment": body.comment})
+    return {"execution_id": execution_id, "status": "rejected"}
+
+
+@app.get("/api/v1/workers/{worker_id}/executions/next")
+def next_engineering_execution(worker_id: str, authorization: str | None = Header(default=None)):
+    authenticate(authorization)
+    expiry = (datetime.now(timezone.utc) + timedelta(seconds=180)).isoformat()
+    with connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        worker = db.execute("SELECT last_seen FROM workers WHERE worker_id=?", (worker_id,)).fetchone()
+        if worker is None:
+            raise HTTPException(404, "Worker not registered")
+        if worker_status(worker["last_seen"]) != "online":
+            return {"execution": None}
+        db.execute("""UPDATE engineering_executions SET status='approved',claimed_by=NULL,lease_expires_at=NULL
+          WHERE status='running' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?""", (now(),))
+        row = db.execute("""SELECT * FROM engineering_executions
+          WHERE worker_id=? AND status='approved' ORDER BY created_at LIMIT 1""", (worker_id,)).fetchone()
+        if row is None:
+            return {"execution": None}
+        db.execute("""UPDATE engineering_executions SET status='running',claimed_by=?,lease_expires_at=?
+          WHERE execution_id=? AND status='approved'""", (worker_id, expiry, row["execution_id"]))
+        record_event(db, row["task_id"], "build_execution_claimed", worker_id,
+                     {"execution_id": row["execution_id"]})
+        project = db.execute("SELECT worker_workspaces_json FROM projects WHERE project_id=?",
+                             (row["project_id"],)).fetchone()
+        workspace = json.loads(project["worker_workspaces_json"] or "{}").get(worker_id) if project else None
+        if not workspace:
+            db.execute("UPDATE engineering_executions SET status='failed',completed_at=?,result_json=? WHERE execution_id=?",
+                       (now(), json.dumps({"error": "No workspace mapping for assigned worker"}), row["execution_id"]))
+            return {"execution": None}
+        return {"execution": {"execution_id": row["execution_id"], "worker_id": worker_id,
+          "workspace": workspace, "source_path": row["source_path"], "expected_sha256": row["expected_sha256"]}}
+
+
+@app.post("/api/v1/workers/{worker_id}/executions/result")
+def engineering_execution_result(worker_id: str, body: EngineeringExecutionResult,
+                                 authorization: str | None = Header(default=None)):
+    authenticate(authorization)
+    with connect() as db:
+        row = db.execute("SELECT task_id,status,claimed_by FROM engineering_executions WHERE execution_id=?",
+                         (body.execution_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "Execution request not found")
+        if body.worker_id != worker_id or row["claimed_by"] != worker_id or row["status"] != "running":
+            raise HTTPException(409, "Execution request is not leased to this worker")
+        result_json = json.dumps(body.result)
+        db.execute("""UPDATE engineering_executions SET status=?,completed_at=?,result_json=?,lease_expires_at=NULL
+          WHERE execution_id=?""", ("completed" if body.status == "completed" else "failed",
+          now(), result_json, body.execution_id))
+        record_event(db, row["task_id"], "build_execution_" + body.status, worker_id,
+                     {"execution_id": body.execution_id, "result": body.result})
+    return {"execution_id": body.execution_id, "status": body.status}

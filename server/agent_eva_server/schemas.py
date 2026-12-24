@@ -80,3 +80,18 @@ class EngineeringChangeResult(BaseModel):
     worker_id: str = Field(min_length=1, max_length=100)
     status: str = Field(pattern="^(applied|failed)$")
     result: dict[str, Any] = Field(default_factory=dict)
+
+
+class EngineeringExecutionCreate(BaseModel):
+    source_path: str = Field(min_length=1, max_length=300)
+
+
+class EngineeringExecutionDecision(BaseModel):
+    comment: str | None = Field(default=None, max_length=2000)
+
+
+class EngineeringExecutionResult(BaseModel):
+    execution_id: str = Field(min_length=1, max_length=100)
+    worker_id: str = Field(min_length=1, max_length=100)
+    status: str = Field(pattern="^(completed|failed)$")
+    result: dict[str, Any] = Field(default_factory=dict)

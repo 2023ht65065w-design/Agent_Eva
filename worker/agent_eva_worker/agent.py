@@ -1,4 +1,7 @@
 import ctypes
+import hashlib
+import subprocess
+import tempfile
 import os
 import platform
 import shutil
@@ -103,7 +106,7 @@ def _gpu_metadata():
         return {"available": False, "vendor": "NVIDIA", "name": None, "memory_total_bytes": None}
 
 def collect_host_metadata(workspace_root=None, gpu_metadata=None):
-    tool_names = ("python3", "python", "git", "cmake", "ninja", "gcc", "g++", "clang", "clang++", "pytest", "node", "npm")
+    tool_names = ("python3", "python", "git", "cmake", "ninja", "gcc", "g++", "clang", "clang++", "pytest", "node", "npm", "bwrap")
     disk = None
     if workspace_root:
         try:
@@ -339,6 +342,118 @@ class Worker:
         response.raise_for_status()
         return {"change_set_id": change_id, "status": status, "result": result}
 
+    def execute_approved_build_once(self):
+        """Build one approved C++ source with fixed flags and run it in a fail-closed bubblewrap sandbox."""
+        response = self.session.get(
+            f"{self.server_url}/api/v1/workers/{self.worker_id}/executions/next", timeout=10
+        )
+        response.raise_for_status()
+        job = response.json().get("execution")
+        if job is None:
+            return None
+        execution_id = job["execution_id"]
+        result = {}
+        status = "failed"
+        try:
+            if os.name != "posix" or platform.system() != "Linux":
+                raise RuntimeError("M4.4 execution currently requires Linux")
+            workspace = self.allowed_workspace(job.get("workspace", self._workspace_for_execution(job)))
+            rel = str(job["source_path"]).replace("\\", "/")
+            parts = rel.split("/")
+            if (not rel or rel.startswith("/") or any(p in ("", ".", "..") for p in parts)
+                    or Path(rel).suffix.lower() not in {".cpp", ".cc", ".cxx"}):
+                raise ValueError("Unsafe or unsupported C++ source path")
+            source = workspace.joinpath(*parts)
+            current = workspace
+            for part in parts:
+                current = current / part
+                if current.is_symlink():
+                    raise ValueError("Symlink traversal is not allowed for execution sources")
+            if not source.is_file() or not source.resolve().is_relative_to(workspace):
+                raise ValueError("Source file is missing or outside workspace")
+            digest = hashlib.sha256(source.read_bytes()).hexdigest()
+            if digest != job["expected_sha256"]:
+                raise ValueError("Source file hash differs from the approved proposal")
+            compiler = shutil.which("g++")
+            if not compiler:
+                raise RuntimeError("g++ is not installed; install build-essential on this worker")
+            sandbox = shutil.which("bwrap")
+            if not sandbox:
+                raise RuntimeError("bubblewrap (bwrap) is required; execution is disabled until it is installed")
+            # Keep build artifacts in a dedicated writable host temp directory that is
+            # bind-mounted into the sandbox. Compiler scratch files go to a separate
+            # private tmpfs so the read-only project workspace stays untouched.
+            with tempfile.TemporaryDirectory(prefix="agent-eva-m44-", dir="/var/tmp") as temp:
+                binary = str(Path(temp) / "program")
+                build_cmd = [sandbox, "--die-with-parent", "--unshare-net", "--ro-bind", "/", "/",
+                             "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+                             "--bind", temp, temp,
+                             "--chdir", str(workspace), "--setenv", "HOME", "/nonexistent",
+                             "--setenv", "TMPDIR", "/tmp",
+                             "--setenv", "PATH", os.path.dirname(compiler) + ":/usr/bin:/bin",
+                             compiler, "-std=c++17", "-Wall", "-Wextra", "-Wpedantic",
+                             "-O2", str(source), "-o", binary]
+                build = subprocess.run(build_cmd, cwd=str(workspace), stdin=subprocess.DEVNULL,
+                                       capture_output=True, text=True, timeout=60, check=False,
+                                       env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+                result["build"] = {
+                    "command": ["g++", "-std=c++17", "-Wall", "-Wextra", "-Wpedantic", "-O2",
+                                rel, "-o", "<temporary-artifact>"],
+                    "exit_code": build.returncode,
+                    "stdout": build.stdout[-32768:],
+                    "stderr": build.stderr[-32768:],
+                    "duration_limit_seconds": 60,
+                }
+                if build.returncode != 0:
+                    raise RuntimeError("C++ build failed")
+                # Read-only host filesystem, isolated network, private /tmp; no shell and no user arguments.
+                # Bubblewrap bind destinations must already exist inside the sandbox.
+                # /opt/agent-eva-artifact is not guaranteed to exist on the host, and
+                # the root filesystem is read-only here. Create the mountpoint inside
+                # the private writable /tmp, then expose only the compiled artifact
+                # read-only to the runtime process.
+                run_cmd = [sandbox, "--die-with-parent", "--unshare-net", "--ro-bind", "/", "/",
+                           "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+                           "--dir", "/tmp/agent-eva-artifact",
+                           "--ro-bind", temp, "/tmp/agent-eva-artifact",
+                           "--chdir", str(workspace), "--setenv", "HOME", "/nonexistent",
+                           "--setenv", "TMPDIR", "/tmp",
+                           "--setenv", "PATH", "/usr/bin:/bin",
+                           "/tmp/agent-eva-artifact/program"]
+                run = subprocess.run(run_cmd, cwd=str(workspace), stdin=subprocess.DEVNULL,
+                                     capture_output=True, text=True, timeout=10, check=False,
+                                     env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+                result["execution"] = {
+                    "exit_code": run.returncode,
+                    "stdout": run.stdout[-32768:],
+                    "stderr": run.stderr[-32768:],
+                    "timeout_seconds": 10,
+                    "sandbox": "bubblewrap: read-only filesystem, isolated network, private /tmp",
+                }
+                status = "completed" if run.returncode == 0 else "failed"
+                result["message"] = "Build and sandboxed execution completed" if status == "completed" else "Program returned a non-zero exit code"
+        except subprocess.TimeoutExpired as exc:
+            result["error"] = "Build or execution timed out"
+            result["stdout"] = (exc.stdout or b"").decode(errors="replace")[-32768:] if isinstance(exc.stdout, bytes) else str(exc.stdout or "")[-32768:]
+            result["stderr"] = (exc.stderr or b"").decode(errors="replace")[-32768:] if isinstance(exc.stderr, bytes) else str(exc.stderr or "")[-32768:]
+        except Exception as exc:
+            result["error"] = str(exc)
+        response = self.session.post(
+            f"{self.server_url}/api/v1/workers/{self.worker_id}/executions/result",
+            json={"execution_id": execution_id, "worker_id": self.worker_id,
+                  "status": status, "result": result}, timeout=15,
+        )
+        response.raise_for_status()
+        return {"execution_id": execution_id, "status": status, "result": result}
+
+    def _workspace_for_execution(self, job):
+        # M4.4 API returns a worker-relative workspace only after a project mapping is verified.
+        # Older server payloads are intentionally rejected instead of guessing a workspace.
+        workspace = job.get("workspace")
+        if not workspace:
+            raise ValueError("Execution payload did not include a project workspace")
+        return workspace
+
     def run_forever(self, poll_seconds=3, heartbeat_seconds=15, registration_seconds=60):
         self.validate_config()
         print(f"Agent_Eva worker {self.worker_id} connecting to {self.server_url}")
@@ -359,6 +474,9 @@ class Worker:
                 change_outcome = self.apply_approved_change_once()
                 if change_outcome:
                     print(change_outcome)
+                execution_outcome = self.execute_approved_build_once()
+                if execution_outcome:
+                    print(execution_outcome)
                 outcome = self.poll_once()
                 if outcome:
                     print(outcome)

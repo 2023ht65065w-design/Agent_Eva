@@ -20,15 +20,15 @@ Commands:
   init              Create the shared token (only if it does not exist)
   server            Start Ollama (if needed) and the Agent_Eva control server
   hp-worker         Start the HP local worker
-  alienware-worker  Start the Alienware worker connected to the HP server
+  alienware-worker  Start the Alienware worker against the local Alienware server
   build             Build server/worker wheels and compile Python sources
   test              Run server and worker test suites
   health            Check the local server health endpoint
   token             Print the shared token for QR/pairing use (keep private)
   help              Show this help
 
-Run server and worker in separate terminal windows. On the HP, `server`
-starts Ollama automatically if its local API is not already reachable.
+Run server and worker in separate terminal windows. On Alienware, `server`
+starts the sole Ollama runtime automatically if its local API is not already reachable.
 On Alienware, use `alienware-worker`; it does not start a second Ollama runtime.
 HELP
 }
@@ -45,7 +45,7 @@ start_ollama_if_needed() {
   fi
   command -v ollama >/dev/null 2>&1 || {
     echo "Ollama is not reachable and the 'ollama' command is not installed." >&2
-    echo "Install Ollama on the HP control-plane machine, then rerun ./agent_eva.sh server." >&2
+    echo "Install Ollama on the Alienware control-plane machine, then rerun ./agent_eva.sh server." >&2
     exit 1
   }
   mkdir -p "$OLLAMA_LOG_DIR"
@@ -120,9 +120,13 @@ case "${1:-help}" in
     "$ROOT/server/run.sh"
     ;;
   hp-worker)
-    [[ -s "$TOKEN_FILE" ]] || { echo "Run ./agent_eva.sh init first." >&2; exit 1; }
+    [[ -s "$TOKEN_FILE" ]] || { echo "Copy the Alienware shared token to $TOKEN_FILE first (chmod 600)." >&2; exit 1; }
     mkdir -p "$WORKSPACE"
-    export AGENT_EVA_SERVER_URL="${AGENT_EVA_SERVER_URL:-http://127.0.0.1:8765}"
+    if [[ -z "${AGENT_EVA_SERVER_URL:-}" ]]; then
+      read -r -p "Enter Alienware server LAN IP or hostname: " ALIENWARE_SERVER
+      [[ -n "$ALIENWARE_SERVER" ]] || { echo "Alienware server address is required." >&2; exit 1; }
+      export AGENT_EVA_SERVER_URL="http://${ALIENWARE_SERVER}:8765"
+    fi
     export AGENT_EVA_SHARED_TOKEN="$(<"$TOKEN_FILE")"
     export AGENT_EVA_WORKER_ID="${AGENT_EVA_WORKER_ID:-hp-local}"
     export AGENT_EVA_WORKER_NAME="${AGENT_EVA_WORKER_NAME:-HP Ubuntu Local Worker}"
@@ -130,12 +134,9 @@ case "${1:-help}" in
     exec "$ROOT/worker/run.sh"
     ;;
   alienware-worker)
-    [[ -s "$TOKEN_FILE" ]] || { echo "Copy the HP shared token to $TOKEN_FILE first (chmod 600)." >&2; exit 1; }
-    if [[ -z "${AGENT_EVA_SERVER_URL:-}" ]]; then
-      read -r -p "Enter HP server LAN IP or hostname: " HP_SERVER
-      [[ -n "$HP_SERVER" ]] || { echo "HP server address is required." >&2; exit 1; }
-      export AGENT_EVA_SERVER_URL="http://${HP_SERVER}:8765"
-    fi
+    [[ -s "$TOKEN_FILE" ]] || { echo "Run ./agent_eva.sh init first." >&2; exit 1; }
+    export AGENT_EVA_SERVER_URL="${AGENT_EVA_SERVER_URL:-http://127.0.0.1:8765}"
+    export AGENT_EVA_SHARED_TOKEN="$(<"$TOKEN_FILE")"
     export AGENT_EVA_WORKER_ID="${AGENT_EVA_WORKER_ID:-alienware-local}"
     export AGENT_EVA_WORKER_NAME="${AGENT_EVA_WORKER_NAME:-Alienware Ubuntu Development Worker}"
     export AGENT_EVA_WORKSPACE_ROOTS="${AGENT_EVA_WORKSPACE_ROOTS:-$WORKSPACE}"

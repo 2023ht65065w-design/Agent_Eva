@@ -666,3 +666,57 @@ def test_m43_rejects_unsafe_or_oversized_generated_paths(monkeypatch, tmp_path):
         assert exc.status_code == 502
     else:
         raise AssertionError('Oversized file accepted')
+
+
+def test_m44_execution_requires_applied_change_and_second_approval(monkeypatch, tmp_path):
+    c, main, database = setup_client(monkeypatch, tmp_path)
+    register(c, "alienware-local", "Alienware")
+    create_project(c, "alienware-local", "cpp", "/tmp/agent-eva/cpp")
+    task_id = "task-m44"
+    change_id = "change-m44"
+    with database.connect() as db:
+        db.execute("""INSERT INTO tasks(task_id,project_id,task_type,status,created_at,max_attempts)
+                      VALUES(?,?,?,?,?,1)""", (task_id, "cpp", "engineering", "approved", main.now()))
+        db.execute("""INSERT INTO engineering_change_sets
+          (change_set_id,task_id,project_id,worker_id,status,model,files_json,summary,created_at)
+          VALUES(?,?,?,?,?,?,?,?,?)""",
+          (change_id, task_id, "cpp", "alienware-local", "applied", "local-test",
+           json.dumps([{"path":"calculator.cpp","content":"int main(){return 0;}"}]), "test", main.now()))
+    created = c.post(f"/api/v1/engineering-changes/{change_id}/executions",
+                     headers=hdr(), json={"source_path":"calculator.cpp"})
+    assert created.status_code == 200
+    execution_id = created.json()["execution_id"]
+    assert created.json()["status"] == "pending_approval"
+    assert c.get("/api/v1/workers/alienware-local/executions/next", headers=hdr()).json()["execution"] is None
+    assert c.post(f"/api/v1/engineering-executions/{execution_id}/approve",
+                  headers=hdr(), json={"comment":"approved"}).status_code == 200
+    job = c.get("/api/v1/workers/alienware-local/executions/next", headers=hdr()).json()["execution"]
+    assert job["execution_id"] == execution_id
+    assert job["workspace"] == "/tmp/agent-eva/cpp"
+    assert job["expected_sha256"]
+    wrong = c.post("/api/v1/workers/other/executions/result", headers=hdr(),
+                   json={"execution_id":execution_id,"worker_id":"other","status":"completed","result":{}})
+    assert wrong.status_code == 409
+    done = c.post("/api/v1/workers/alienware-local/executions/result", headers=hdr(),
+                  json={"execution_id":execution_id,"worker_id":"alienware-local",
+                        "status":"completed","result":{"message":"ok"}})
+    assert done.status_code == 200
+    assert c.get("/api/v1/engineering-executions", headers=hdr()).json()[0]["status"] == "completed"
+
+
+def test_m44_rejects_unsafe_and_non_cpp_sources(monkeypatch, tmp_path):
+    c, _, database = setup_client(monkeypatch, tmp_path)
+    register(c, "alienware-local", "Alienware")
+    create_project(c, "alienware-local", "cpp", "/tmp/agent-eva/cpp")
+    with database.connect() as db:
+        db.execute("""INSERT INTO tasks(task_id,project_id,task_type,status,created_at,max_attempts)
+                      VALUES('task-m44','cpp','engineering','approved',?,1)""", (datetime.now(timezone.utc).isoformat(),))
+        db.execute("""INSERT INTO engineering_change_sets
+          (change_set_id,task_id,project_id,worker_id,status,model,files_json,summary,created_at)
+          VALUES('change-m44','task-m44','cpp','alienware-local','applied','local-test',?,'test',?)""",
+          (json.dumps([{"path":"calculator.cpp","content":"int main(){}"},
+                       {"path":"notes.txt","content":"hello"}]), datetime.now(timezone.utc).isoformat()))
+    assert c.post("/api/v1/engineering-changes/change-m44/executions", headers=hdr(),
+                  json={"source_path":"../calculator.cpp"}).status_code == 422
+    assert c.post("/api/v1/engineering-changes/change-m44/executions", headers=hdr(),
+                  json={"source_path":"notes.txt"}).status_code == 422

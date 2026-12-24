@@ -28,4 +28,4 @@ else
   echo "WARNING: Node.js not found; skipped VS Code extension syntax checks."
 fi
 
-echo "Build completed successfully."
+echo "M4.4 server/worker package build completed successfully."

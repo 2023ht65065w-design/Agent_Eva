@@ -174,3 +174,80 @@ def test_m43_worker_applies_only_new_files_and_never_overwrites(tmp_path):
     failed = existing.apply_approved_change_once()
     assert failed['status'] == 'failed'
     assert target.read_text() == 'int generated() { return 1; }'
+
+
+def test_m44_execution_fails_closed_without_bubblewrap(tmp_path, monkeypatch):
+    import hashlib
+    import agent_eva_worker.agent as agent_module
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    source = workspace / "main.cpp"
+    source.write_text("int main(){return 0;}")
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+
+    class ExecutionSession(Fake):
+        def get(self, url, **kwargs):
+            return Resp({"execution": {
+                "execution_id": "exec-1", "workspace": str(workspace),
+                "source_path": "main.cpp", "expected_sha256": digest,
+            }})
+    fake = ExecutionSession()
+    worker = Worker("http://localhost:8765", "t", "alienware-local", "Alienware",
+                    [str(tmp_path)], fake)
+    original_which = agent_module.shutil.which
+    def fake_which(name):
+        if name == "bwrap":
+            return None
+        return original_which(name)
+    monkeypatch.setattr(agent_module.shutil, "which", fake_which)
+    result = worker.execute_approved_build_once()
+    assert result["status"] == "failed"
+    assert "bubblewrap" in result["result"]["error"]
+    posted = fake.calls[-1][2]["json"]
+    assert posted["status"] == "failed"
+    assert posted["result"]["error"]
+
+
+def test_m44_runtime_mountpoint_is_created_inside_private_tmp(tmp_path, monkeypatch):
+    """The runtime artifact mountpoint must exist without writing to the read-only root."""
+    import hashlib
+    import subprocess
+    import agent_eva_worker.agent as agent_module
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    source = workspace / "calculator.cpp"
+    source.write_text("int main() { return 0; }", encoding="utf-8")
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+
+    class ExecutionSession(Fake):
+        def get(self, url, **kwargs):
+            return Resp({"execution": {
+                "execution_id": "exec-mountpoint", "workspace": str(workspace),
+                "source_path": "calculator.cpp", "expected_sha256": digest,
+            }})
+
+    fake = ExecutionSession()
+    worker = Worker("http://localhost:8765", "t", "alienware-local", "Alienware",
+                    [str(tmp_path)], fake)
+    monkeypatch.setattr(agent_module.shutil, "which",
+                        lambda name: "/usr/bin/g++" if name == "g++" else "/usr/bin/bwrap")
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append(command)
+        return subprocess.CompletedProcess(command, 0, stdout="ok\n", stderr="")
+
+    monkeypatch.setattr(agent_module.subprocess, "run", fake_run)
+    result = worker.execute_approved_build_once()
+
+    assert result["status"] == "completed"
+    assert len(calls) == 2
+    runtime = calls[1]
+    assert runtime[runtime.index("--tmpfs") + 1] == "/tmp"
+    assert runtime[runtime.index("--dir") + 1] == "/tmp/agent-eva-artifact"
+    artifact_bind = runtime.index("--ro-bind", runtime.index("--dir") + 2)
+    assert runtime[artifact_bind + 1] != ""
+    assert runtime[artifact_bind + 2] == "/tmp/agent-eva-artifact"
+    assert runtime[-1] == "/tmp/agent-eva-artifact/program"
