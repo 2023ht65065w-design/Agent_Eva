@@ -720,3 +720,36 @@ def test_m44_rejects_unsafe_and_non_cpp_sources(monkeypatch, tmp_path):
                   json={"source_path":"../calculator.cpp"}).status_code == 422
     assert c.post("/api/v1/engineering-changes/change-m44/executions", headers=hdr(),
                   json={"source_path":"notes.txt"}).status_code == 422
+
+
+def test_m45_test_request_requires_applied_proposal_and_separate_approval(monkeypatch, tmp_path):
+    c, main, database = setup_client(monkeypatch, tmp_path)
+    register(c, "alienware-local", "Alienware")
+    create_project(c, "alienware-local", "cpp", "/tmp/agent-eva/cpp")
+    with database.connect() as db:
+        db.execute("INSERT INTO tasks(task_id,project_id,task_type,status,created_at,max_attempts) VALUES('task-m45','cpp','engineering','approved',?,1)", (main.now(),))
+        db.execute("""INSERT INTO engineering_change_sets(change_set_id,task_id,project_id,worker_id,status,model,files_json,summary,created_at) VALUES('change-m45','task-m45','cpp','alienware-local','applied','local-test',?,'test proposal',?)""", (json.dumps([{"path":"tests/unit.cpp","content":"#include <cassert>\nint main(){assert(2+2==4);}"}]),main.now()))
+    created=c.post('/api/v1/engineering-changes/change-m45/tests',headers=hdr(),json={"test_type":"unit","test_source_path":"tests/unit.cpp"})
+    assert created.status_code==200,created.text
+    test_id=created.json()["test_id"]
+    assert created.json()["status"]=="pending_approval"
+    assert c.get('/api/v1/workers/alienware-local/tests/next',headers=hdr()).json()["test"] is None
+    assert c.post(f'/api/v1/engineering-tests/{test_id}/approve',headers=hdr(),json={}).status_code==200
+    job=c.get('/api/v1/workers/alienware-local/tests/next',headers=hdr()).json()["test"]
+    assert job["test_id"]==test_id and job["test_type"]=="unit"
+    wrong=c.post('/api/v1/workers/other/tests/result',headers=hdr(),json={"test_id":test_id,"worker_id":"other","status":"completed","result":{}})
+    assert wrong.status_code==409
+    done=c.post('/api/v1/workers/alienware-local/tests/result',headers=hdr(),json={"test_id":test_id,"worker_id":"alienware-local","status":"completed","result":{"message":"Test run passed"}})
+    assert done.status_code==200
+    assert c.get('/api/v1/engineering-tests',headers=hdr()).json()[0]["status"]=="completed"
+
+
+def test_m45_rejects_unsafe_or_unapproved_test_sources(monkeypatch, tmp_path):
+    c, main, database=setup_client(monkeypatch,tmp_path)
+    register(c,"alienware-local","Alienware"); create_project(c,"alienware-local","cpp","/tmp/agent-eva/cpp")
+    with database.connect() as db:
+        db.execute("INSERT INTO tasks(task_id,project_id,task_type,status,created_at,max_attempts) VALUES('task-m45','cpp','engineering','approved',?,1)",(main.now(),))
+        db.execute("INSERT INTO engineering_change_sets(change_set_id,task_id,project_id,worker_id,status,model,files_json,summary,created_at) VALUES('change-m45','task-m45','cpp','alienware-local','applied','local-test',?,'test',?)",(json.dumps([{"path":"tests/test.cpp","content":"int main(){return 0;}"}]),main.now()))
+    assert c.post('/api/v1/engineering-changes/change-m45/tests',headers=hdr(),json={"test_type":"unit","test_source_path":"../escape.cpp"}).status_code==422
+    assert c.post('/api/v1/engineering-changes/change-m45/tests',headers=hdr(),json={"test_type":"integration","test_source_path":"missing.cpp"}).status_code==422
+    assert c.post('/api/v1/engineering-changes/change-m45/tests',headers=hdr(),json={"test_type":"e2e","test_source_path":"tests/test.cpp"}).status_code==422

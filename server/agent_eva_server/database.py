@@ -113,6 +113,28 @@ def init_db():
             );
             CREATE INDEX IF NOT EXISTS idx_engineering_executions_status
               ON engineering_executions(status, created_at);
+            CREATE TABLE IF NOT EXISTS engineering_tests (
+              test_id TEXT PRIMARY KEY,
+              change_set_id TEXT NOT NULL,
+              task_id TEXT NOT NULL,
+              project_id TEXT NOT NULL,
+              worker_id TEXT NOT NULL,
+              test_type TEXT NOT NULL CHECK(test_type IN ('unit','integration')),
+              test_source_path TEXT NOT NULL,
+              expected_sha256 TEXT NOT NULL,
+              status TEXT NOT NULL,
+              created_at TEXT NOT NULL,
+              approved_at TEXT,
+              claimed_by TEXT,
+              lease_expires_at TEXT,
+              completed_at TEXT,
+              result_json TEXT,
+              FOREIGN KEY(change_set_id) REFERENCES engineering_change_sets(change_set_id),
+              FOREIGN KEY(task_id) REFERENCES tasks(task_id),
+              FOREIGN KEY(project_id) REFERENCES projects(project_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_engineering_tests_status
+              ON engineering_tests(status, created_at);
             CREATE TABLE IF NOT EXISTS ai_execution_lock (
               lock_id INTEGER PRIMARY KEY CHECK(lock_id = 1),
               owner_id TEXT,

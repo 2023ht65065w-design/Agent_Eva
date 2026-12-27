@@ -95,3 +95,19 @@ class EngineeringExecutionResult(BaseModel):
     worker_id: str = Field(min_length=1, max_length=100)
     status: str = Field(pattern="^(completed|failed)$")
     result: dict[str, Any] = Field(default_factory=dict)
+
+
+class EngineeringTestCreate(BaseModel):
+    test_type: str = Field(pattern="^(unit|integration)$")
+    test_source_path: str = Field(min_length=1, max_length=300)
+
+
+class EngineeringTestDecision(BaseModel):
+    comment: str | None = Field(default=None, max_length=2000)
+
+
+class EngineeringTestResult(BaseModel):
+    test_id: str = Field(min_length=1, max_length=100)
+    worker_id: str = Field(min_length=1, max_length=100)
+    status: str = Field(pattern="^(completed|failed)$")
+    result: dict[str, Any] = Field(default_factory=dict)

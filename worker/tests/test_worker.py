@@ -251,3 +251,15 @@ def test_m44_runtime_mountpoint_is_created_inside_private_tmp(tmp_path, monkeypa
     assert runtime[artifact_bind + 1] != ""
     assert runtime[artifact_bind + 2] == "/tmp/agent-eva-artifact"
     assert runtime[-1] == "/tmp/agent-eva-artifact/program"
+
+
+def test_m45_empty_test_poll_does_not_execute_or_submit_result(tmp_path):
+    root=tmp_path/"workspace"; root.mkdir()
+    fake=Fake()
+    def empty_test(url, **kwargs):
+        fake.calls.append(("GET", url, kwargs))
+        return Resp({"test":None})
+    fake.get=empty_test
+    worker=Worker("http://localhost","secret","alienware-local","Alienware",[str(root)],fake)
+    assert worker.execute_approved_test_once() is None
+    assert len(fake.calls)==1 and fake.calls[0][0]=="GET"

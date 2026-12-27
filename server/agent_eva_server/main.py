@@ -12,10 +12,10 @@ from fastapi.responses import HTMLResponse
 
 from .config import SHARED_TOKEN
 from .database import connect, init_db
-from .schemas import AIGenerateRequest, EngineeringTaskCreate, EngineeringChangeGenerate, EngineeringChangeDecision, EngineeringChangeResult, EngineeringExecutionCreate, EngineeringExecutionDecision, EngineeringExecutionResult, TaskApprovalDecision, ProjectCreate, ProjectUpdate, WorkspaceMapping, TaskCreate, TaskResult, WorkerHeartbeat, WorkerRegister
+from .schemas import AIGenerateRequest, EngineeringTaskCreate, EngineeringChangeGenerate, EngineeringChangeDecision, EngineeringChangeResult, EngineeringExecutionCreate, EngineeringExecutionDecision, EngineeringExecutionResult, EngineeringTestCreate, EngineeringTestDecision, EngineeringTestResult, TaskApprovalDecision, ProjectCreate, ProjectUpdate, WorkspaceMapping, TaskCreate, TaskResult, WorkerHeartbeat, WorkerRegister
 from . import ai_runtime
 
-APP_VERSION = "0.9.0"
+APP_VERSION = "0.10.0"
 TASK_LEASE_SECONDS = 60
 WORKER_ONLINE_SECONDS = 45
 
@@ -994,6 +994,91 @@ def reject_engineering_execution(execution_id: str, body: EngineeringExecutionDe
         record_event(db, row["task_id"], "build_execution_rejected", "dashboard",
                      {"execution_id": execution_id, "comment": body.comment})
     return {"execution_id": execution_id, "status": "rejected"}
+
+
+# M4.5 — approval-gated, fixed-policy C++ test execution.
+@app.post("/api/v1/engineering-changes/{change_set_id}/tests")
+def create_engineering_test(change_set_id: str, body: EngineeringTestCreate, authorization: str | None = Header(default=None)):
+    authenticate(authorization)
+    rel = body.test_source_path.replace("\\", "/")
+    parts = rel.split("/")
+    if rel.startswith("/") or any(part in ("", ".", "..") for part in parts) or len(parts) > 8 or Path(rel).suffix.lower() not in {".cpp", ".cc", ".cxx"}:
+        raise HTTPException(422, "Test source must be a safe relative C++ source path")
+    with connect() as db:
+        change = db.execute("SELECT * FROM engineering_change_sets WHERE change_set_id=?", (change_set_id,)).fetchone()
+        if change is None: raise HTTPException(404, "Code proposal not found")
+        if change["status"] != "applied": raise HTTPException(409, "Only successfully applied proposals can be tested")
+        files = json.loads(change["files_json"])
+        source = next((item for item in files if item.get("path") == rel), None)
+        if source is None: raise HTTPException(422, "Test source must be included in the applied proposal")
+        digest = hashlib.sha256(source["content"].encode("utf-8")).hexdigest()
+        test_id = str(uuid4())
+        db.execute("""INSERT INTO engineering_tests (test_id,change_set_id,task_id,project_id,worker_id,test_type,test_source_path,expected_sha256,status,created_at) VALUES(?,?,?,?,?,?,?,?,'pending_approval',?)""", (test_id,change_set_id,change["task_id"],change["project_id"],change["worker_id"],body.test_type,rel,digest,now()))
+        record_event(db, change["task_id"], "engineering_test_submitted_for_approval", "dashboard", {"test_id":test_id,"change_set_id":change_set_id,"test_type":body.test_type,"test_source_path":rel})
+    return {"test_id":test_id,"status":"pending_approval","message":"Test execution requires separate explicit approval."}
+
+@app.get("/api/v1/engineering-tests")
+def list_engineering_tests(authorization: str | None = Header(default=None)):
+    authenticate(authorization)
+    with connect() as db:
+        rows=db.execute("SELECT t.*,p.name project_name FROM engineering_tests t JOIN projects p ON p.project_id=t.project_id ORDER BY t.created_at DESC LIMIT 100").fetchall()
+    result=[]
+    for row in rows:
+        item=dict(row); item["result"]=json.loads(item.pop("result_json") or "null"); result.append(item)
+    return result
+
+@app.post("/api/v1/engineering-tests/{test_id}/approve")
+def approve_engineering_test(test_id: str, body: EngineeringTestDecision, authorization: str | None = Header(default=None)):
+    authenticate(authorization)
+    with connect() as db:
+        row=db.execute("SELECT task_id,status FROM engineering_tests WHERE test_id=?",(test_id,)).fetchone()
+        if row is None: raise HTTPException(404,"Test request not found")
+        if row["status"]!="pending_approval": raise HTTPException(409,"Only pending test requests can be approved")
+        db.execute("UPDATE engineering_tests SET status='approved',approved_at=? WHERE test_id=?",(now(),test_id))
+        record_event(db,row["task_id"],"engineering_test_approved","dashboard",{"test_id":test_id,"comment":body.comment})
+    return {"test_id":test_id,"status":"approved"}
+
+@app.post("/api/v1/engineering-tests/{test_id}/reject")
+def reject_engineering_test(test_id: str, body: EngineeringTestDecision, authorization: str | None = Header(default=None)):
+    authenticate(authorization)
+    with connect() as db:
+        row=db.execute("SELECT task_id,status FROM engineering_tests WHERE test_id=?",(test_id,)).fetchone()
+        if row is None: raise HTTPException(404,"Test request not found")
+        if row["status"]!="pending_approval": raise HTTPException(409,"Only pending test requests can be rejected")
+        db.execute("UPDATE engineering_tests SET status='rejected',completed_at=?,result_json=? WHERE test_id=?",(now(),json.dumps({"comment":body.comment}),test_id))
+        record_event(db,row["task_id"],"engineering_test_rejected","dashboard",{"test_id":test_id,"comment":body.comment})
+    return {"test_id":test_id,"status":"rejected"}
+
+@app.get("/api/v1/workers/{worker_id}/tests/next")
+def next_engineering_test(worker_id: str, authorization: str | None = Header(default=None)):
+    authenticate(authorization); expiry=(datetime.now(timezone.utc)+timedelta(seconds=180)).isoformat()
+    with connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        worker=db.execute("SELECT last_seen FROM workers WHERE worker_id=?",(worker_id,)).fetchone()
+        if worker is None: raise HTTPException(404,"Worker not registered")
+        if worker_status(worker["last_seen"])!="online": return {"test":None}
+        db.execute("UPDATE engineering_tests SET status='approved',claimed_by=NULL,lease_expires_at=NULL WHERE status='running' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?",(now(),))
+        row=db.execute("SELECT * FROM engineering_tests WHERE worker_id=? AND status='approved' ORDER BY created_at LIMIT 1",(worker_id,)).fetchone()
+        if row is None: return {"test":None}
+        db.execute("UPDATE engineering_tests SET status='running',claimed_by=?,lease_expires_at=? WHERE test_id=? AND status='approved'",(worker_id,expiry,row["test_id"]))
+        record_event(db,row["task_id"],"engineering_test_claimed",worker_id,{"test_id":row["test_id"]})
+        project=db.execute("SELECT worker_workspaces_json FROM projects WHERE project_id=?",(row["project_id"],)).fetchone()
+        workspace=json.loads(project["worker_workspaces_json"] or "{}").get(worker_id) if project else None
+        if not workspace:
+            db.execute("UPDATE engineering_tests SET status='failed',completed_at=?,result_json=? WHERE test_id=?",(now(),json.dumps({"error":"No workspace mapping for assigned worker"}),row["test_id"]))
+            return {"test":None}
+        return {"test":{"test_id":row["test_id"],"worker_id":worker_id,"workspace":workspace,"test_type":row["test_type"],"test_source_path":row["test_source_path"],"expected_sha256":row["expected_sha256"]}}
+
+@app.post("/api/v1/workers/{worker_id}/tests/result")
+def engineering_test_result(worker_id: str, body: EngineeringTestResult, authorization: str | None = Header(default=None)):
+    authenticate(authorization)
+    with connect() as db:
+        row=db.execute("SELECT task_id,status,claimed_by FROM engineering_tests WHERE test_id=?",(body.test_id,)).fetchone()
+        if row is None: raise HTTPException(404,"Test request not found")
+        if body.worker_id!=worker_id or row["claimed_by"]!=worker_id or row["status"]!="running": raise HTTPException(409,"Test request is not leased to this worker")
+        db.execute("UPDATE engineering_tests SET status=?,completed_at=?,result_json=?,lease_expires_at=NULL WHERE test_id=?",("completed" if body.status=="completed" else "failed",now(),json.dumps(body.result),body.test_id))
+        record_event(db,row["task_id"],"engineering_test_"+body.status,worker_id,{"test_id":body.test_id,"result":body.result})
+    return {"test_id":body.test_id,"status":body.status}
 
 
 @app.get("/api/v1/workers/{worker_id}/executions/next")

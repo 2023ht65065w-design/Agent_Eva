@@ -446,6 +446,46 @@ class Worker:
         response.raise_for_status()
         return {"execution_id": execution_id, "status": status, "result": result}
 
+    def execute_approved_test_once(self):
+        """Compile and run one approved C++ test source with fixed policy inside Bubblewrap."""
+        response = self.session.get(f"{self.server_url}/api/v1/workers/{self.worker_id}/tests/next", timeout=10)
+        response.raise_for_status()
+        job = response.json().get("test")
+        if job is None: return None
+        test_id=job["test_id"]; result={}; status="failed"
+        try:
+            if os.name != "posix" or platform.system() != "Linux": raise RuntimeError("M4.5 tests currently require Linux")
+            workspace=self.allowed_workspace(job["workspace"])
+            rel=str(job["test_source_path"]).replace("\\","/"); parts=rel.split("/")
+            if rel.startswith("/") or any(x in ("", ".", "..") for x in parts) or Path(rel).suffix.lower() not in {".cpp", ".cc", ".cxx"}: raise ValueError("Unsafe or unsupported C++ test source path")
+            source=workspace.joinpath(*parts); current=workspace
+            for part in parts:
+                current=current/part
+                if current.is_symlink(): raise ValueError("Symlink traversal is not allowed for test sources")
+            if not source.is_file() or not source.resolve().is_relative_to(workspace): raise ValueError("Test source is missing or outside workspace")
+            digest=hashlib.sha256(source.read_bytes()).hexdigest()
+            if digest!=job["expected_sha256"]: raise ValueError("Test source hash differs from approved proposal")
+            compiler=shutil.which("g++"); sandbox=shutil.which("bwrap")
+            if not compiler: raise RuntimeError("g++ is not installed on this worker")
+            if not sandbox: raise RuntimeError("bubblewrap (bwrap) is required; test execution is disabled")
+            with tempfile.TemporaryDirectory(prefix="agent-eva-m45-",dir="/var/tmp") as temp:
+                binary=str(Path(temp)/"test-program")
+                build_cmd=[sandbox,"--die-with-parent","--unshare-net","--ro-bind","/","/","--dev","/dev","--proc","/proc","--tmpfs","/tmp","--bind",temp,temp,"--chdir",str(workspace),"--setenv","HOME","/nonexistent","--setenv","TMPDIR","/tmp","--setenv","PATH",os.path.dirname(compiler)+":/usr/bin:/bin",compiler,"-std=c++17","-Wall","-Wextra","-Wpedantic","-O0",str(source),"-o",binary]
+                build=subprocess.run(build_cmd,cwd=str(workspace),stdin=subprocess.DEVNULL,capture_output=True,text=True,timeout=60,check=False,env={"PATH":"/usr/bin:/bin","LANG":"C.UTF-8"})
+                result["build"]={"exit_code":build.returncode,"stdout":build.stdout[-32768:],"stderr":build.stderr[-32768:],"timeout_seconds":60}
+                if build.returncode!=0: raise RuntimeError("C++ test build failed")
+                run_cmd=[sandbox,"--die-with-parent","--unshare-net","--ro-bind","/","/","--dev","/dev","--proc","/proc","--tmpfs","/tmp","--dir","/tmp/agent-eva-test-artifact","--ro-bind",temp,"/tmp/agent-eva-test-artifact","--chdir",str(workspace),"--setenv","HOME","/nonexistent","--setenv","TMPDIR","/tmp","--setenv","PATH","/usr/bin:/bin","/tmp/agent-eva-test-artifact/test-program"]
+                run=subprocess.run(run_cmd,cwd=str(workspace),stdin=subprocess.DEVNULL,capture_output=True,text=True,timeout=30,check=False,env={"PATH":"/usr/bin:/bin","LANG":"C.UTF-8"})
+                result["test"]={"type":job["test_type"],"exit_code":run.returncode,"stdout":run.stdout[-32768:],"stderr":run.stderr[-32768:],"timeout_seconds":30,"sandbox":"bubblewrap: read-only filesystem, isolated network, private /tmp"}
+                status="completed" if run.returncode==0 else "failed"
+                result["message"]="Test run passed" if status=="completed" else "Test program returned a non-zero exit code"
+        except subprocess.TimeoutExpired as exc:
+            result["error"]="Test build or execution timed out"; result["stdout"]=str(exc.stdout or "")[-32768:]; result["stderr"]=str(exc.stderr or "")[-32768:]
+        except Exception as exc: result["error"]=str(exc)
+        response=self.session.post(f"{self.server_url}/api/v1/workers/{self.worker_id}/tests/result",json={"test_id":test_id,"worker_id":self.worker_id,"status":status,"result":result},timeout=15)
+        response.raise_for_status()
+        return {"test_id":test_id,"status":status,"result":result}
+
     def _workspace_for_execution(self, job):
         # M4.4 API returns a worker-relative workspace only after a project mapping is verified.
         # Older server payloads are intentionally rejected instead of guessing a workspace.
@@ -477,6 +517,9 @@ class Worker:
                 execution_outcome = self.execute_approved_build_once()
                 if execution_outcome:
                     print(execution_outcome)
+                test_outcome = self.execute_approved_test_once()
+                if test_outcome:
+                    print(test_outcome)
                 outcome = self.poll_once()
                 if outcome:
                     print(outcome)

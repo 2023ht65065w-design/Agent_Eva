@@ -248,3 +248,8 @@ sudo apt install bubblewrap
 ```
 
 The Alienware worker launcher defaults to `http://127.0.0.1:8765`. The future HP worker launcher prompts for the Alienware server LAN address unless `AGENT_EVA_SERVER_URL` is set.
+
+
+## M4.5 — Controlled Testing Framework
+
+M4.5 adds separately approved, fixed-policy C++ unit/integration test execution for test translation units included in an applied code proposal. See `docs/M4_5_ACCEPTANCE.md` for workflow, constraints, and acceptance criteria.
